@@ -14,13 +14,13 @@ Version 0.1 is not a stable API. Expect breaks before 1.0.
 
 ```toml
 [dependencies]
-rust-agent-tool = "0.1.0"
+rust-agent-tool = "0.2.0"
 ```
 
 The optional `runner` feature adds `StdRunner`, a reference process runner:
 
 ```toml
-rust-agent-tool = { version = "0.1.0", features = ["runner"] }
+rust-agent-tool = { version = "0.2.0", features = ["runner"] }
 ```
 
 MSRV is 1.99.1 (edition 2024). The crate contains no `unsafe` code.
