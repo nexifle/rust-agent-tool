@@ -1,179 +1,21 @@
-//! Host example: `EditSource` and `EditSink` over real files in one directory.
-//!
-//! This is not part of the SDK. The library still does not call `std::fs`.
-//! The host resolves the model path, checks that every canonical component
-//! stays inside the workspace, compares the bytes it read with the bytes the
-//! tool hands back, and replaces the file through a sibling temp file and a
-//! rename.
-
-use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use rust_agent_tool::edit::{
-    ApplyError, EditFile, IS_DIRECTORY, NOT_FOUND, OUTSIDE_WORKSPACE, OpenError, STALE,
-};
+//! Real filesystem host in a private, flat directory. All test writers share
+//! the generation lock. As with any cooperating writer protocol, an unrelated
+//! process ignoring that lock could race the final rename.
 use rust_agent_tool::{
-    EditConfig, EditOutcome, EditPermit, EditRefusal, EditSink, EditSource, EditTool, HostFailure,
-    async_trait, path_is_within,
+    ApplyError, CallContext, EditConfig, EditSession, EditSink, EditTool, FileBody, FileMeta,
+    FileVersion, ReadConfig, ReadNode, ReadOutcome, ReadSource, ReadTool, SourceFailure, Tool,
+    async_trait,
 };
-use serde_json::json;
-
-/// Workspace jail. A model path is resolved against `root` and accepted only
-/// when every canonical component stays inside that directory.
-struct FsHooks {
-    root: PathBuf,
-}
-
-impl FsHooks {
-    fn new(root: PathBuf) -> Self {
-        Self { root }
-    }
-
-    /// Walk `model_path` from the canonical workspace root.
-    ///
-    /// An absolute path and any `.` or `..` component are refused before the
-    /// disk is touched. An existing component is canonicalized, so a symlink
-    /// that leaves the workspace is refused instead of followed.
-    fn resolve(&self, model_path: &str) -> Result<PathBuf, ResolveError> {
-        let raw = Path::new(model_path);
-        if raw.is_absolute() {
-            return Err(outside());
-        }
-
-        let root = fs::canonicalize(&self.root).map_err(io_failure)?;
-        let mut current = root.clone();
-        let mut components = raw.components().peekable();
-        if components.peek().is_none() {
-            return Err(missing("path has no file name"));
-        }
-
-        while let Some(component) = components.next() {
-            let Component::Normal(name) = component else {
-                return Err(outside());
-            };
-            let next = current.join(name);
-            let is_last = components.peek().is_none();
-
-            if !next.exists() {
-                if !path_is_within(&next, &root) {
-                    return Err(outside());
-                }
-                if is_last {
-                    return Err(missing("file does not exist"));
-                }
-                current = next;
-                continue;
-            }
-
-            let canonical = fs::canonicalize(&next).map_err(io_failure)?;
-            if !path_is_within(&canonical, &root) {
-                return Err(outside());
-            }
-            if is_last {
-                if canonical.is_dir() {
-                    return Err(ResolveError::Refusal(EditRefusal::IsDirectory));
-                }
-                return Ok(canonical);
-            }
-            current = canonical;
-        }
-
-        Err(missing("path has no file name"))
-    }
-}
-
-/// Why the jail did not return a path.
-enum ResolveError {
-    Refusal(EditRefusal),
-    Failed(HostFailure),
-}
-
-impl From<ResolveError> for OpenError {
-    fn from(error: ResolveError) -> Self {
-        match error {
-            ResolveError::Refusal(refusal) => Self::Refusal(refusal),
-            ResolveError::Failed(failure) => Self::Failed(failure),
-        }
-    }
-}
-
-impl From<ResolveError> for ApplyError {
-    fn from(error: ResolveError) -> Self {
-        match error {
-            ResolveError::Refusal(refusal) => Self::Refusal(refusal),
-            ResolveError::Failed(failure) => Self::Failed(failure),
-        }
-    }
-}
-
-fn outside() -> ResolveError {
-    ResolveError::Refusal(EditRefusal::OutsideWorkspace)
-}
-
-fn missing(message: &str) -> ResolveError {
-    ResolveError::Refusal(EditRefusal::NotFound {
-        message: message.to_string(),
-    })
-}
-
-fn io_failure(error: std::io::Error) -> ResolveError {
-    ResolveError::Failed(HostFailure::new(error.to_string()))
-}
-
-fn sink_failure(error: std::io::Error) -> ApplyError {
-    ApplyError::Failed(HostFailure::new(error.to_string()))
-}
-
-#[async_trait]
-impl EditSource for FsHooks {
-    async fn open(&self, path: &str) -> Result<EditFile, OpenError> {
-        let resolved = self.resolve(path)?;
-        let bytes = fs::read(&resolved)
-            .map_err(|error| OpenError::Failed(HostFailure::new(error.to_string())))?;
-        Ok(EditFile { bytes })
-    }
-}
-
-#[async_trait]
-impl EditSink for FsHooks {
-    async fn apply(&self, path: &str, before: &str, after: &str) -> Result<EditPermit, ApplyError> {
-        let resolved = self.resolve(path)?;
-        let current = fs::read(&resolved).map_err(sink_failure)?;
-        if current != before.as_bytes() {
-            return Err(ApplyError::Stale);
-        }
-
-        // Sibling temp file then an atomic rename, so a failure never leaves a
-        // half-written file at the path the model named.
-        let temp = resolved.with_extension(format!("edit-{}.tmp", unique()));
-        fs::write(&temp, after.as_bytes()).map_err(sink_failure)?;
-        fs::rename(&temp, &resolved).map_err(|error| {
-            let _ = fs::remove_file(&temp);
-            sink_failure(error)
-        })?;
-        Ok(EditPermit::new(after.len()))
-    }
-}
-
-/// A source that rewrites the file between `open` and `apply`.
-struct StaleSource {
-    inner: FsHooks,
-    /// Absolute path rewritten after `open` already returned the old bytes.
-    poison: PathBuf,
-    poison_bytes: Vec<u8>,
-}
-
-#[async_trait]
-impl EditSource for StaleSource {
-    async fn open(&self, path: &str) -> Result<EditFile, OpenError> {
-        let file = self.inner.open(path).await?;
-        fs::write(&self.poison, &self.poison_bytes).expect("poison the file");
-        Ok(file)
-    }
-}
-
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
 fn unique() -> u64 {
     static TICK: AtomicU64 = AtomicU64::new(0);
     TICK.fetch_add(1, Ordering::Relaxed)
@@ -208,168 +50,492 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
-fn tool(root: &Path) -> EditTool<FsHooks, FsHooks> {
-    EditTool::new(
-        EditConfig::new(),
-        FsHooks::new(root.to_path_buf()),
-        FsHooks::new(root.to_path_buf()),
-    )
-}
-
-fn failed_code(outcome: &EditOutcome) -> &'static str {
-    match outcome {
-        EditOutcome::Failed { code, .. } => code,
-        other => panic!("expected a failure, got {other:?}"),
+struct Body(FileVersion, Vec<u8>);
+#[async_trait]
+impl FileBody for Body {
+    fn version(&self) -> Option<FileVersion> {
+        Some(self.0.clone())
+    }
+    async fn read_at(&self, at: u64, max: usize) -> Result<Vec<u8>, SourceFailure> {
+        Ok(self.1[at as usize..at as usize + max].to_vec())
     }
 }
-
-#[test]
-fn a_parent_segment_is_outside_the_workspace_and_creates_nothing() {
-    // The workspace is a child of the temp directory, so `../outside.txt` names
-    // a path next to it that no other test can already own.
-    let base = TempWorkspace(workspace());
-    let root = base.0.join("ws");
-    fs::create_dir(&root).expect("workspace");
-
-    let outcome = run(tool(&root).execute(&json!({
-        "path": "../outside.txt",
-        "old_text": "a",
-        "new_text": "b"
-    })))
-    .expect("input");
-
-    assert_eq!(failed_code(&outcome), OUTSIDE_WORKSPACE);
-    assert!(!base.0.join("outside.txt").exists());
+#[derive(Clone)]
+struct Host {
+    root: Arc<TempWorkspace>,
+    state: Arc<Mutex<State>>,
 }
-
-#[cfg(unix)]
-#[test]
-fn a_symlink_that_leaves_the_workspace_is_refused() {
-    let root = TempWorkspace(workspace());
-    let outside = TempWorkspace(workspace());
-    std::os::unix::fs::symlink(&outside.0, root.0.join("escape")).expect("symlink");
-
-    let outcome = run(tool(&root.0).execute(&json!({
-        "path": "escape/notes.txt",
-        "old_text": "a",
-        "new_text": "b"
-    })))
-    .expect("input");
-
-    assert_eq!(failed_code(&outcome), OUTSIDE_WORKSPACE);
-    assert!(fs::read_dir(&outside.0).expect("outside").next().is_none());
+#[derive(Default)]
+struct State {
+    generation: u64,
+    race: bool,
+    hide: bool,
 }
-
-#[test]
-fn a_directory_is_not_a_file_and_a_missing_file_is_not_found() {
-    let root = TempWorkspace(workspace());
-    fs::create_dir(root.0.join("dir")).expect("dir");
-    let tool = tool(&root.0);
-
-    let directory = run(tool.execute(&json!({
-        "path": "dir",
-        "old_text": "a",
-        "new_text": "b"
-    })))
-    .expect("input");
-    assert_eq!(failed_code(&directory), IS_DIRECTORY);
-
-    let absent = run(tool.execute(&json!({
-        "path": "gone.txt",
-        "old_text": "a",
-        "new_text": "b"
-    })))
-    .expect("input");
-    assert_eq!(failed_code(&absent), NOT_FOUND);
-    assert!(!root.0.join("gone.txt").exists());
+impl Host {
+    fn resolve(&self, path: &str) -> Option<PathBuf> {
+        let mut parts = Path::new(path).components();
+        let Component::Normal(name) = parts.next()? else {
+            return None;
+        };
+        let file = self.root.0.join(name);
+        (parts.next().is_none() && !file.is_symlink()).then_some(file)
+    }
+    fn version(file: &Path, state: &State) -> FileVersion {
+        FileVersion::new(file.to_str().unwrap(), state.generation.to_string())
+    }
 }
-
-#[test]
-fn an_lf_edit_leaves_crlf_on_untouched_lines() {
-    let root = TempWorkspace(workspace());
-    fs::write(root.0.join("win.txt"), b"one\r\ntwo\r\nthree\r\n").expect("seed");
-
-    let outcome = run(tool(&root.0).execute(&json!({
-        "path": "win.txt",
-        "old_text": "one\ntwo\n",
-        "new_text": "ONE\nTWO\n"
-    })))
-    .expect("input");
-
-    match outcome {
-        EditOutcome::Edited { matches, text, .. } => {
-            assert_eq!(matches, 1);
-            assert_eq!(text, "Edited win.txt: replaced 1 occurrence(s), 17 bytes.");
+#[async_trait]
+impl ReadSource for Host {
+    async fn lookup(&self, path: &str) -> Result<ReadNode, SourceFailure> {
+        let state = self.state.lock().unwrap();
+        let Some(file) = self.resolve(path) else {
+            return Ok(ReadNode::OutsideWorkspace);
+        };
+        if file.is_dir() {
+            return Ok(ReadNode::Directory);
         }
-        other => panic!("expected an edit, got {other:?}"),
-    }
-    assert_eq!(
-        fs::read(root.0.join("win.txt")).expect("bytes"),
-        b"ONE\r\nTWO\r\nthree\r\n"
-    );
-}
-
-#[test]
-fn a_stale_compare_and_swap_writes_nothing() {
-    let root = TempWorkspace(workspace());
-    let path = root.0.join("stale.txt");
-    fs::write(&path, b"alpha\n").expect("seed");
-
-    let source = StaleSource {
-        inner: FsHooks::new(root.0.clone()),
-        poison: path.clone(),
-        poison_bytes: b"mutated\n".to_vec(),
-    };
-    let tool = EditTool::new(EditConfig::new(), source, FsHooks::new(root.0.clone()));
-
-    let outcome = run(tool.execute(&json!({
-        "path": "stale.txt",
-        "old_text": "alpha",
-        "new_text": "ALPHA"
-    })))
-    .expect("input");
-
-    match outcome {
-        EditOutcome::Failed { code, text } => {
-            assert_eq!(code, STALE);
-            assert_eq!(
-                text,
-                "AGT_EDIT_STALE: file changed on disk after it was read; read it again"
-            );
+        if !file.exists() || state.hide && state.generation > 0 {
+            return Ok(ReadNode::Absent);
         }
-        other => panic!("expected a stale failure, got {other:?}"),
+        let data = fs::read(&file).unwrap();
+        Ok(ReadNode::File(FileMeta::new(
+            data.len() as u64,
+            Body(Self::version(&file, &state), data),
+        )))
     }
-    assert_eq!(fs::read(&path).expect("bytes"), b"mutated\n");
 }
-
-#[test]
-fn replace_all_rewrites_every_non_overlapping_hit() {
-    let root = TempWorkspace(workspace());
-    fs::write(root.0.join("log.txt"), b"todo one\ntodo two\ntodo three\n").expect("seed");
-
-    let outcome = run(tool(&root.0).execute(&json!({
-        "path": "log.txt",
-        "old_text": "todo",
-        "new_text": "done",
-        "replace_all": true
-    })))
-    .expect("input");
-
-    match outcome {
-        EditOutcome::Edited {
-            matches,
-            bytes,
-            text,
+#[async_trait]
+impl EditSink for Host {
+    async fn compare_and_swap(
+        &self,
+        path: &str,
+        expected: &FileVersion,
+        before: &str,
+        after: &str,
+    ) -> Result<FileVersion, ApplyError> {
+        let mut state = self.state.lock().unwrap();
+        let file = self.resolve(path).ok_or(ApplyError::UnsafePath)?;
+        if state.race {
+            state.generation += 1;
+            fs::write(&file, "other").unwrap()
+        }
+        if Self::version(&file, &state) != *expected
+            || fs::read(&file).unwrap() != before.as_bytes()
+        {
+            return Err(ApplyError::ConcurrentChange);
+        }
+        let temp = self.root.0.join(format!(".tmp-{}", unique()));
+        fs::write(&temp, after).unwrap();
+        fs::set_permissions(&temp, fs::metadata(&file).unwrap().permissions()).unwrap();
+        fs::rename(temp, &file).unwrap();
+        state.generation += 1;
+        Ok(Self::version(&file, &state))
+    }
+}
+struct Fixture {
+    host: Host,
+    read: ReadTool<Host>,
+    edit: EditTool<Host>,
+}
+impl Fixture {
+    fn new(data: &str) -> Self {
+        Self::configured(data, EditConfig::default())
+    }
+    fn configured(data: &str, config: EditConfig) -> Self {
+        let host = Host {
+            root: Arc::new(TempWorkspace(workspace())),
+            state: Arc::default(),
+        };
+        fs::write(host.root.0.join("a"), data).unwrap();
+        let session = EditSession::new(config).unwrap();
+        let read = ReadTool::new(host.clone(), ReadConfig::new())
+            .unwrap()
+            .with_session(session.clone());
+        let edit = EditTool::new(host.clone(), session).unwrap();
+        Self { host, read, edit }
+    }
+    fn data(&self) -> String {
+        fs::read_to_string(self.host.root.0.join("a")).unwrap()
+    }
+    fn rev(&self) -> String {
+        let ReadOutcome::Text {
+            rev: Some(rev),
+            body,
             ..
-        } => {
-            assert_eq!(matches, 3);
-            assert_eq!(bytes, 29);
-            assert_eq!(text, "Edited log.txt: replaced 3 occurrence(s), 29 bytes.");
-        }
-        other => panic!("expected an edit, got {other:?}"),
+        } = run(self.read.execute(&json!({"path":"a","limit":1}))).unwrap()
+        else {
+            panic!()
+        };
+        assert!(body.starts_with(&format!("Revision: {rev}\n")));
+        rev
+    }
+    fn apply(&self, rev: &str, edits: Value) -> Value {
+        run(self
+            .edit
+            .execute(&json!({"path":"a","rev":rev,"edits":edits})))
+    }
+}
+#[test]
+fn snapshot_failures_use_read_codes() {
+    for (data, expected) in [
+        ("abcde", "AGT_READ_LIMIT_EXCEEDED"),
+        ("a\rb", "AGT_READ_UNSUPPORTED_ENCODING"),
+    ] {
+        let f = Fixture::configured(
+            data,
+            EditConfig {
+                max_file_bytes: 4,
+                ..Default::default()
+            },
+        );
+        let input = json!({"path":"a"});
+        let ReadOutcome::Failed { code, message } = run(f.read.execute(&input)).unwrap() else {
+            panic!("expected snapshot failure")
+        };
+        assert_eq!(code, expected);
+        let output = run(f.read.call(&CallContext::new(), input)).unwrap();
+        assert!(output.is_error());
+        assert_eq!(output.content(), format!("{expected}: {message}"));
+    }
+}
+
+#[test]
+fn compact_edit_failures_keep_public_codes_and_status() {
+    let f = Fixture::new("a");
+    for (input, status, code) in [
+        (json!({}), "error", "AGT_EDIT_INVALID_REQUEST"),
+        (
+            json!({"path":"a","rev":"missing","edits":[{"op":"delete","range":[1,1]}]}),
+            "conflict",
+            "AGT_EDIT_STALE_REVISION",
+        ),
+    ] {
+        let output = run(f.edit.call(&CallContext::new(), input)).unwrap();
+        assert!(output.is_error());
+        let result: Value = serde_json::from_str(output.content()).unwrap();
+        assert_eq!(output.content(), result.to_string());
+        assert_eq!(result["status"], status);
+        assert_eq!(result["code"], code);
+    }
+}
+
+#[test]
+fn session_window_reserves_revision_in_minimum_budget() {
+    let f = Fixture::new(&"abc\n".repeat(100));
+    let config = ReadConfig::new().with_max_output_bytes(320).unwrap();
+    let tool = ReadTool::new(f.host.clone(), config)
+        .unwrap()
+        .with_session(EditSession::new(EditConfig::default()).unwrap());
+    let ReadOutcome::Text {
+        rev: Some(rev),
+        body,
+        truncated,
+        end_line,
+        ..
+    } = run(tool.execute(&json!({"path":"a"}))).unwrap()
+    else {
+        panic!()
+    };
+    assert!(body.starts_with(&format!("Revision: {rev}\n")));
+    assert!(truncated && end_line > 0 && body.len() <= 320);
+}
+
+#[test]
+fn bounded_edit_fields_report_the_failing_index() {
+    let f = Fixture::configured(
+        "a\n",
+        EditConfig {
+            max_parts: 1,
+            ..EditConfig::default()
+        },
+    );
+    let rev = f.rev();
+    for op in [
+        json!({"op":"compose","range":[1,1],"parts":[{"text":"a"},{"text":"b"}]}),
+        json!({"op":"compose","range":[1,1],"parts":[{"ref":[1,{}]}]}),
+        json!({"op":"delete","range":[1,1],"extra":[[[{}]]]}),
+    ] {
+        let result = f.apply(&rev, json!([{"op":"insert","after":0,"text":"x"}, op]));
+        assert_eq!(result["code"], "AGT_EDIT_INVALID_REQUEST");
+        assert_eq!(result["edit_index"], 1);
+    }
+    assert_eq!(f.data(), "a\n");
+}
+
+#[test]
+fn scopes_revisions_and_checks_paths() {
+    let f = Fixture::new("data");
+    let rev = f.rev();
+    let root = &f.host.root.0;
+    fs::write(root.join("other"), "data").unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    let attempt = |path: &str| {
+        run(f
+            .edit
+            .execute(&json!({"path":path,"rev":rev,"edits":[{"op":"delete","range":[1,1]}]})))
+    };
+    for (path, code) in [
+        ("../a", "AGT_EDIT_UNSAFE_PATH"),
+        ("dir", "AGT_EDIT_UNSAFE_PATH"),
+        ("missing", "AGT_EDIT_IO_ERROR"),
+        ("other", "AGT_EDIT_STALE_REVISION"),
+    ] {
+        assert_eq!(attempt(path)["code"], code)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("a"), root.join("link")).unwrap();
+        assert_eq!(attempt("link")["code"], "AGT_EDIT_UNSAFE_PATH")
     }
     assert_eq!(
-        fs::read(root.0.join("log.txt")).expect("bytes"),
-        b"done one\ndone two\ndone three\n"
+        Fixture::new("data").apply(&rev, json!([{"op":"delete","range":[1,1]}]))["code"],
+        "AGT_EDIT_STALE_REVISION"
     );
+    assert_eq!(f.data(), "data")
+}
+#[test]
+fn partial_read_full_snapshot_and_rebase() {
+    let f = Fixture::new("\u{feff}a\r\nb\r\nc\r\nd\r\ne\r\n");
+    let rev = f.rev();
+    let first=f.apply(&rev,json!([{"op":"insert","after":0,"text":"new"},{"op":"replace","range":[4,4],"text":"different"}]));
+    assert_eq!(first["status"], "ok", "{first}");
+    let second=f.apply(&rev,json!([{"op":"substitute","range":[2,2],"from":"b","to":"BB","expect":1},{"op":"delete","range":[5,5]}]));
+    assert_eq!(second["rebased"], true, "{second}");
+    assert_eq!(second["rev"], f.rev());
+    assert_eq!(f.data(), "\u{feff}new\r\na\r\nBB\r\nc\r\ndifferent\r\n");
+    for op in [
+        json!({"op":"copy","source":[2,2],"after":3}),
+        json!({"op":"compose","range":[3,3],"parts":[{"ref":[4,4]}]}),
+        json!({"op":"delete","range":[1,1]}),
+    ] {
+        let err = f.apply(&rev, json!([op]));
+        assert_eq!(err["code"], "AGT_EDIT_TARGET_MODIFIED", "{err}")
+    }
+}
+#[test]
+fn stale_and_unverified_commits() {
+    let f = Fixture::new("data");
+    let rev = f.rev();
+    let ops = json!([{"op":"delete","range":[1,1]}]);
+    f.host.state.lock().unwrap().race = true;
+    assert_eq!(
+        f.apply(&rev, ops.clone())["code"],
+        "AGT_EDIT_CONCURRENT_CHANGE"
+    );
+    assert_eq!(f.data(), "other");
+    fs::write(f.host.root.0.join("a"), "data").unwrap();
+    assert_eq!(
+        f.apply(&rev, ops.clone())["code"],
+        "AGT_EDIT_EXTERNAL_CHANGE"
+    );
+    let f = Fixture::new("data");
+    f.host.state.lock().unwrap().hide = true;
+    let result = f.apply(&f.rev(), ops);
+    assert_eq!(result["status"], "committed_unverified");
+    assert!(result["rev"].is_null());
+    assert_eq!(f.data(), "")
+}
+#[test]
+fn composition_and_wrapping_preserve_source() {
+    let f = Fixture::new("a\nb\nc\n");
+    let rev = f.rev();
+    let result=f.apply(&rev,json!([{"op":"wrap","range":[1,1],"before":"{","after":"}","indent":2},{"op":"compose","range":[2,2],"parts":[{"text":"literal\n"},{"ref":[1,1],"indent":1}]},{"op":"copy","source":[2,2],"after":3}]));
+    assert_eq!(result["changed"], 3, "{result}");
+    assert_eq!(f.data(), "{\n  a\n}\nliteral\n a\nc\nb\n")
+}
+#[test]
+fn wrap_preserves_line_boundaries_and_blank_lines() {
+    for (source, last, expected) in [
+        (
+            "\u{feff}雪\r\n\r\n \t\r\nβ",
+            4,
+            "\u{feff}始\r\n  雪\r\n\r\n \t\r\n  β\r\n終",
+        ),
+        ("α\r\nnext", 1, "始\r\n  α\r\n終\r\nnext"),
+        ("x\n", 1, "始\n  x\n終\n"),
+        ("x", 1, "始\n  x\n終"),
+    ] {
+        let f = Fixture::new(source);
+        let r = f.apply(
+            &f.rev(),
+            json!([{"op":"wrap","range":[1,last],"before":"始\n","after":"終\r\n","indent":2}]),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(f.data(), expected);
+    }
+}
+
+#[test]
+fn wrap_mixed_requires_policy_and_keeps_final_terminator() {
+    let f = Fixture::new("x\ny\r\n");
+    let rev = f.rev();
+    let edits = json!([{"op":"wrap","range":[1,2],"before":"{","after":"}"}]);
+    assert_eq!(
+        f.apply(&rev, edits.clone())["code"],
+        "AGT_EDIT_NEWLINE_POLICY"
+    );
+    let r = run(f
+        .edit
+        .execute(&json!({"path":"a","rev":rev,"edits":edits,"newline":"lf"})));
+    assert_eq!(r["status"], "ok", "{r}");
+    assert_eq!(f.data(), "{\nx\ny\r\n}\r\n");
+}
+
+#[test]
+fn malformed_wrap_aborts_batch() {
+    let f = Fixture::new("a\nb");
+    let rev = f.rev();
+    let mut bad = vec![
+        json!({"op":"wrap","range":[2,2],"prefix":"{","suffix":"}"}),
+        json!({"op":"wrap","range":[2,2],"before":"{","after":"}","prefix":"{"}),
+        json!({"op":"wrap","range":[2,2],"before":"{","after":"}","indent":257}),
+    ];
+    for field in ["before", "after"] {
+        let mut op = json!({"op":"wrap","range":[2,2],"before":"{","after":"}"});
+        op.as_object_mut().unwrap().remove(field);
+        bad.push(op.clone());
+        for value in [
+            "",
+            "\n",
+            "\r\n",
+            "a\nb",
+            "a\rb",
+            "a\r",
+            "a\n\n",
+            "a\r\n\r\n",
+            "a\0b",
+        ] {
+            op[field] = json!(value);
+            bad.push(op.clone());
+        }
+        op[field] = json!(1);
+        bad.push(op);
+    }
+    for op in bad {
+        let r = f.apply(&rev, json!([{"op":"delete","range":[1,1]},op]));
+        assert_eq!(r["code"], "AGT_EDIT_INVALID_REQUEST", "{op}: {r}");
+        assert_eq!(f.data(), "a\nb");
+        assert_eq!(f.rev(), rev);
+    }
+}
+
+#[test]
+fn wrap_counts_generated_separators_and_final_terminator() {
+    for source in ["a", "a\n"] {
+        let expected = format!("{{\na\n}}{}", &source[1..]);
+        for max_file_bytes in [expected.len() - 1, expected.len()] {
+            let f = Fixture::configured(
+                source,
+                EditConfig {
+                    max_file_bytes,
+                    ..Default::default()
+                },
+            );
+            let r = f.apply(
+                &f.rev(),
+                json!([{"op":"wrap","range":[1,1],"before":"{","after":"}"}]),
+            );
+            if max_file_bytes == expected.len() {
+                assert_eq!(r["status"], "ok", "{r}");
+                assert_eq!(f.data(), expected);
+            } else {
+                assert_eq!(r["code"], "AGT_EDIT_LIMIT_EXCEEDED", "{r}");
+                assert_eq!(f.data(), source);
+            }
+        }
+    }
+}
+
+#[test]
+fn tool_spec_examples_execute_as_written() {
+    let source = "head\na\nb\nc\nd\ntail\n";
+    let f = Fixture::new(source);
+    let examples: Vec<Value> = f
+        .edit
+        .spec()
+        .description()
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (op, expected) in [
+        ("wrap", "head\ntry {\n  a\n  b\n  c\n  d\n}\ntail\n"),
+        ("compose", "head\nc\nd\na\nb\ntail\n"),
+    ] {
+        let example = examples.iter().find(|e| e["op"] == op).unwrap();
+        let file = Fixture::new(source);
+        let result = file.apply(&file.rev(), json!([example]));
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(file.data(), expected);
+    }
+}
+
+#[test]
+fn insertion_points_cannot_touch_either_end_of_a_target_range() {
+    let source = "head\na\nb\nc\nd\ntail\n";
+    for after in 0..=6 {
+        for insertion in [
+            json!({"op":"insert","after":after,"text":"extra"}),
+            json!({"op":"copy","after":after,"source":[1,1]}),
+        ] {
+            let file = Fixture::new(source);
+            let rev = file.rev();
+            let result = file.apply(&rev, json!([{"op":"delete","range":[2,5]},insertion]));
+            if (1..=5).contains(&after) {
+                assert_eq!(result["code"], "AGT_EDIT_OVERLAP", "{result}");
+                assert_eq!(file.data(), source);
+                assert_eq!(file.rev(), rev);
+            } else {
+                assert_eq!(result["status"], "ok", "{result}");
+            }
+        }
+    }
+}
+
+#[test]
+fn no_partial_application_or_legacy_requests() {
+    let f = Fixture::new("a\nb");
+    let rev = f.rev();
+    for (op, code) in [
+        (
+            json!({"op":"insert","after":1,"text":"x"}),
+            "AGT_EDIT_OVERLAP",
+        ),
+        (
+            json!({"oldText":"b","newText":"B"}),
+            "AGT_EDIT_INVALID_REQUEST",
+        ),
+        (
+            json!({"op":"substitute","range":[2,2],"from":"b","to":"B","expect":2}),
+            "AGT_EDIT_PRECONDITION_FAILED",
+        ),
+    ] {
+        let r = f.apply(&rev, json!([{"op":"delete","range":[1,1]},op]));
+        assert_eq!(r["code"], code, "{r}");
+        assert_eq!(f.rev(), rev);
+        assert_eq!(f.data(), "a\nb")
+    }
+}
+#[test]
+fn limit_and_fifo() {
+    let f = Fixture::configured(
+        "",
+        EditConfig {
+            max_file_bytes: 4,
+            max_snapshots: 1,
+            ..Default::default()
+        },
+    );
+    let rev = f.rev();
+    let ops = json!([{"op":"insert","after":0,"text":"a"}]);
+    assert_eq!(f.apply(&rev, ops.clone())["status"], "ok");
+    assert_eq!(f.apply(&rev, ops)["code"], "AGT_EDIT_STALE_REVISION");
+    assert_eq!(
+        f.apply(
+            &f.rev(),
+            json!([{"op":"wrap","range":[1,1],"before":"{","after":"}","indent":256}])
+        )["code"],
+        "AGT_EDIT_LIMIT_EXCEEDED"
+    );
+    assert_eq!(f.data(), "a")
 }
