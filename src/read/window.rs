@@ -34,12 +34,12 @@ const LINE_TRUNCATED_MARKER: &str = " [line truncated]";
 /// The caller has already validated `offset`, clamped `limit`, and checked
 /// that `max_output_bytes` is at least 320. The scanner does not repeat those
 /// checks.
-pub(crate) struct WindowRequest {
+pub(crate) struct WindowRequest<'a> {
     /// Text to scan, either the entire file or a prefix of it.
     ///
     /// The scanner walks this slice with a cursor. It never copies every line
     /// and never needs a second copy of the file.
-    pub bytes: Vec<u8>,
+    pub bytes: &'a [u8],
     /// When true, `bytes` is the entire file. When false, `bytes` is only a prefix
     /// and the file continues, so the end of the slice is not EOF.
     pub entire_file: bool,
@@ -185,7 +185,7 @@ enum StopReason {
 /// even without a trailing newline. Invalid UTF-8 anywhere the scan reaches is
 /// reported through [`WindowOutcome::decode_error`] instead of a body.
 #[must_use]
-pub(crate) fn scan_window(request: WindowRequest) -> WindowOutcome {
+pub(crate) fn scan_window(request: WindowRequest<'_>) -> WindowOutcome {
     let WindowRequest {
         bytes,
         entire_file,
@@ -220,7 +220,7 @@ pub(crate) fn scan_window(request: WindowRequest) -> WindowOutcome {
         }
 
         let line_start = cursor;
-        let Some((payload_end, next_cursor)) = split_line(&bytes, cursor, entire_file) else {
+        let Some((payload_end, next_cursor)) = split_line(bytes, cursor, entire_file) else {
             stop = StopReason::PartialLine;
             break;
         };
@@ -444,9 +444,9 @@ mod tests {
 
     /// Builds a request for a whole file with budgets generous enough for a
     /// case to override only the field it exercises.
-    fn request(bytes: &[u8]) -> WindowRequest {
+    fn request(bytes: &[u8]) -> WindowRequest<'_> {
         WindowRequest {
-            bytes: bytes.to_vec(),
+            bytes,
             entire_file: true,
             lines_before: 0,
             force_first_line_truncated: false,
@@ -460,7 +460,7 @@ mod tests {
     }
 
     /// Builds a request for a prefix of a larger file.
-    fn prefix_request(bytes: &[u8]) -> WindowRequest {
+    fn prefix_request(bytes: &[u8]) -> WindowRequest<'_> {
         let mut req = request(bytes);
         req.entire_file = false;
         req
@@ -470,7 +470,7 @@ mod tests {
     ///
     /// Every caller uses an entire file or a stop that is final, so the scan
     /// must not ask for more bytes.
-    fn scan(request: WindowRequest) -> WindowOutcome {
+    fn scan(request: WindowRequest<'_>) -> WindowOutcome {
         let outcome = scan_window(request);
         assert!(!outcome.decode_error, "unexpected decode failure");
         assert!(!outcome.needs_more, "unexpected request for more bytes");

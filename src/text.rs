@@ -1,4 +1,4 @@
-//! Text helpers shared by the write tool and a later edit tool.
+//! Text helpers for whole-file writes.
 //!
 //! [`normalize_newlines`] converts line endings with one forward pass over
 //! bytes and allocates only when a conversion changes something. The

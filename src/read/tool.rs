@@ -15,6 +15,9 @@ use super::window::{WindowRequest, scan_window};
 
 /// Code for an unexpected host failure while looking up or reading a file.
 const AGT_READ_SOURCE_FAILED: &str = "AGT_READ_SOURCE_FAILED";
+const AGT_READ_LIMIT_EXCEEDED: &str = "AGT_READ_LIMIT_EXCEEDED";
+const AGT_READ_UNSUPPORTED_ENCODING: &str = "AGT_READ_UNSUPPORTED_ENCODING";
+const AGT_READ_UNSAFE_PATH: &str = "AGT_READ_UNSAFE_PATH";
 /// Code for a path that does not exist.
 const AGT_READ_NOT_FOUND: &str = "AGT_READ_NOT_FOUND";
 /// Code for a path that names a directory.
@@ -43,7 +46,9 @@ const AGT_READ_OFFSET_PAST_EOF: &str = "AGT_READ_OFFSET_PAST_EOF";
 pub enum ReadOutcome {
     /// UTF-8 text selected by the requested offset and limit.
     Text {
-        /// Rendered numbered lines and footer.
+        /// Full-file revision for snapshot editing, if enabled.
+        rev: Option<String>,
+        /// Rendered numbered lines and footer, including any revision header.
         body: String,
         /// Whether more lines exist after `body`.
         truncated: bool,
@@ -84,6 +89,7 @@ pub enum ReadOutcome {
 #[derive(Debug)]
 pub struct ReadTool<S: ReadSource> {
     source: S,
+    session: Option<crate::EditSession>,
     config: ReadConfig,
     name: String,
     description: String,
@@ -126,6 +132,7 @@ impl<S: ReadSource> ReadTool<S> {
 
         Ok(Self {
             source,
+            session: None,
             config,
             name,
             description,
@@ -134,6 +141,14 @@ impl<S: ReadSource> ReadTool<S> {
             limit_description,
             spec,
         })
+    }
+
+    /// Enable full immutable text snapshots and revision headers. The host
+    /// must supply a trusted [FileBody::version] for each text file.
+    #[must_use]
+    pub fn with_session(mut self, session: crate::EditSession) -> Self {
+        self.session = Some(session);
+        self
     }
 
     /// Replaces the tool name and rebuilds the spec.
@@ -222,6 +237,10 @@ impl<S: ReadSource> ReadTool<S> {
         let input = parse_input(input, &self.config)?;
         let path = input.path.as_str();
 
+        let mut registry = match &self.session {
+            Some(s) => Some(s.lock().await),
+            None => None,
+        };
         let node = match self.source.lookup(path).await {
             Ok(node) => node,
             Err(failure) => return Ok(source_failed(&failure)),
@@ -257,7 +276,7 @@ impl<S: ReadSource> ReadTool<S> {
             ReadNode::File(meta) => meta,
         };
 
-        if byte_len == 0 {
+        if byte_len == 0 && registry.is_none() {
             return Ok(ReadOutcome::Notice {
                 code: None,
                 message: "File exists but is empty.".to_string(),
@@ -266,12 +285,80 @@ impl<S: ReadSource> ReadTool<S> {
 
         let sample_len = std::cmp::min(byte_len, self.config.binary_sample_bytes() as u64) as usize;
         let body_ref = body.as_ref();
-        let sample = match read_limited(body_ref, 0, sample_len, byte_len).await {
-            Ok(bytes) => bytes,
-            Err(outcome) => return Ok(outcome),
+        let sample = if sample_len == 0 {
+            Vec::new()
+        } else {
+            match read_limited(body_ref, 0, sample_len, byte_len).await {
+                Ok(bytes) => bytes,
+                Err(outcome) => return Ok(outcome),
+            }
         };
 
-        match classify(byte_len, &sample) {
+        let class = classify(byte_len, &sample);
+        if matches!(class, Class::Empty | Class::Utf8)
+            && let Some(registry) = registry.as_mut()
+        {
+            let (version, data) = match registry
+                .load(body_ref, byte_len, self.config.chunk_bytes(), sample)
+                .await
+            {
+                Ok(file) => file,
+                Err(err) => {
+                    return Ok(ReadOutcome::Failed {
+                        code: match err["code"].as_str() {
+                            Some("AGT_EDIT_LIMIT_EXCEEDED") => AGT_READ_LIMIT_EXCEEDED,
+                            Some("AGT_EDIT_UNSUPPORTED_ENCODING") => AGT_READ_UNSUPPORTED_ENCODING,
+                            Some("AGT_EDIT_UNSAFE_PATH") => AGT_READ_UNSAFE_PATH,
+                            _ => AGT_READ_SOURCE_FAILED,
+                        },
+                        message: err["message"].as_str().unwrap_or("Snapshot failed").into(),
+                    });
+                }
+            };
+            let snapshot = registry.observe(version, data);
+            let header = format!("Revision: {}\n", snapshot.rev);
+            let Some(budget) = self.config.max_output_bytes().checked_sub(header.len()) else {
+                return Ok(ReadOutcome::Failed {
+                    code: AGT_READ_LIMIT_EXCEEDED,
+                    message: "Output budget too small for revision".into(),
+                });
+            };
+            if snapshot.body().is_empty() {
+                return Ok(ReadOutcome::Text {
+                    rev: Some(snapshot.rev.clone()),
+                    body: header,
+                    truncated: false,
+                    start_line: 0,
+                    end_line: 0,
+                });
+            }
+            let window = scan_window(WindowRequest {
+                bytes: snapshot.body().as_bytes(),
+                offset: input.offset,
+                limit: input.limit,
+                requested_limit: input.requested_limit,
+                max_lines: self.config.max_lines(),
+                max_line_bytes: self.config.max_line_bytes(),
+                max_output_bytes: budget,
+                entire_file: true,
+                lines_before: 0,
+                force_first_line_truncated: false,
+            });
+            if window.offset_past_eof {
+                return Ok(ReadOutcome::Notice {
+                    code: Some(AGT_READ_OFFSET_PAST_EOF),
+                    message: window.body,
+                });
+            }
+            return Ok(ReadOutcome::Text {
+                rev: Some(snapshot.rev.clone()),
+                body: header + &window.body,
+                truncated: window.truncated,
+                start_line: window.start_line,
+                end_line: window.end_line,
+            });
+        }
+        match class {
             Class::Empty => Ok(ReadOutcome::Notice {
                 code: None,
                 message: "File exists but is empty.".to_string(),
@@ -350,7 +437,7 @@ impl<S: ReadSource> ReadTool<S> {
         loop {
             let entire_file = file_at >= byte_len;
             let outcome = scan_window(WindowRequest {
-                bytes: buffer.clone(),
+                bytes: &buffer,
                 offset: input.offset,
                 limit: input.limit,
                 requested_limit: input.requested_limit,
@@ -431,6 +518,7 @@ impl<S: ReadSource> ReadTool<S> {
                 outcome.truncated || outcome.total_lines.is_some() || outcome.body.is_empty()
             );
             return ReadOutcome::Text {
+                rev: None,
                 body: outcome.body,
                 truncated: outcome.truncated,
                 start_line: outcome.start_line,
@@ -760,6 +848,7 @@ mod tests {
                 truncated,
                 start_line,
                 end_line,
+                rev: None,
             } => {
                 assert_eq!(
                     body,
@@ -891,6 +980,17 @@ mod tests {
             .with_parameter_description("path", "  ")
             .expect_err("blank parameter description");
         assert!(error.to_string().starts_with("AGT_SPEC_INVALID: "));
+    }
+
+    #[test]
+    fn snapshot_requires_a_trusted_version() {
+        let source = MemorySource::new();
+        source.insert_file("hello.txt", b"hello".to_vec());
+        let tool = read_tool(source)
+            .with_session(crate::EditSession::new(crate::EditConfig::default()).unwrap());
+        let output = run(tool.call(&CallContext::new(), json!({"path":"hello.txt"}))).unwrap();
+        assert!(output.is_error());
+        assert!(output.content().starts_with("AGT_READ_UNSAFE_PATH: "));
     }
 
     #[test]
