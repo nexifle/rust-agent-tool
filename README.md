@@ -8,7 +8,7 @@ Agent tool contract with host-injected read, exec, write, and edit tools.
 
 A host describes a tool, calls it, and reports a contract failure through one shared boundary. Filesystem and process access stay on the host: this crate does not call `std::fs`, search `PATH`, read `std::env`, canonicalize paths, or pick an async runtime.
 
-Version 0.1 is not a stable API. Expect breaks before 1.0.
+Expect breaking API changes before 1.0.
 
 ## Install
 
