@@ -8,6 +8,7 @@ license = "MIT"
 readme = "README.md"
 repository = "https://github.com/nexifle/rust-agent-tool"
 exclude = [
+    ".github/",
     "references-codebase/",
     ".agents/",
     ".pi/",
