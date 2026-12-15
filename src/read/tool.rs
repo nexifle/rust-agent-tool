@@ -16,7 +16,6 @@ use super::window::{WindowRequest, scan_window};
 /// Code for an unexpected host failure while looking up or reading a file.
 const AGT_READ_SOURCE_FAILED: &str = "AGT_READ_SOURCE_FAILED";
 const AGT_READ_LIMIT_EXCEEDED: &str = "AGT_READ_LIMIT_EXCEEDED";
-const AGT_READ_UNSUPPORTED_ENCODING: &str = "AGT_READ_UNSUPPORTED_ENCODING";
 const AGT_READ_UNSAFE_PATH: &str = "AGT_READ_UNSAFE_PATH";
 /// Code for a path that does not exist.
 const AGT_READ_NOT_FOUND: &str = "AGT_READ_NOT_FOUND";
@@ -145,6 +144,8 @@ impl<S: ReadSource> ReadTool<S> {
 
     /// Enable full immutable text snapshots and revision headers. The host
     /// must supply a trusted [FileBody::version] for each text file.
+    /// If a snapshot cannot be loaded, readable windows remain available
+    /// without a revision. Missing trusted versions still fail closed.
     #[must_use]
     pub fn with_session(mut self, session: crate::EditSession) -> Self {
         self.session = Some(session);
@@ -299,20 +300,33 @@ impl<S: ReadSource> ReadTool<S> {
             && let Some(registry) = registry.as_mut()
         {
             let (version, data) = match registry
-                .load(body_ref, byte_len, self.config.chunk_bytes(), sample)
+                .load(
+                    body_ref,
+                    byte_len,
+                    self.config.chunk_bytes(),
+                    sample.clone(),
+                )
                 .await
             {
                 Ok(file) => file,
-                Err(err) => {
+                Err(err) if err["code"] == "AGT_EDIT_UNSAFE_PATH" => {
                     return Ok(ReadOutcome::Failed {
-                        code: match err["code"].as_str() {
-                            Some("AGT_EDIT_LIMIT_EXCEEDED") => AGT_READ_LIMIT_EXCEEDED,
-                            Some("AGT_EDIT_UNSUPPORTED_ENCODING") => AGT_READ_UNSUPPORTED_ENCODING,
-                            Some("AGT_EDIT_UNSAFE_PATH") => AGT_READ_UNSAFE_PATH,
-                            _ => AGT_READ_SOURCE_FAILED,
-                        },
+                        code: AGT_READ_UNSAFE_PATH,
                         message: err["message"].as_str().unwrap_or("Snapshot failed").into(),
                     });
+                }
+                Err(_) => {
+                    // Only the requested window needs to be readable.
+                    return Ok(self
+                        .read_text(
+                            body_ref,
+                            path,
+                            byte_len,
+                            sample,
+                            &input,
+                            "Read only (no edit revision).\n",
+                        )
+                        .await);
                 }
             };
             let snapshot = registry.observe(version, data);
@@ -371,7 +385,7 @@ impl<S: ReadSource> ReadTool<S> {
                 message: format!("File is binary and was not returned: {path}."),
             }),
             Class::Utf8 => Ok(self
-                .read_text(body_ref, path, byte_len, sample, &input)
+                .read_text(body_ref, path, byte_len, sample, &input, "")
                 .await),
         }
     }
@@ -427,6 +441,7 @@ impl<S: ReadSource> ReadTool<S> {
         byte_len: u64,
         sample: Vec<u8>,
         input: &super::input::ReadInput,
+        header: &str,
     ) -> ReadOutcome {
         let mut buffer = sample;
         let mut file_at = buffer.len() as u64;
@@ -443,7 +458,7 @@ impl<S: ReadSource> ReadTool<S> {
                 requested_limit: input.requested_limit,
                 max_lines: self.config.max_lines(),
                 max_line_bytes: self.config.max_line_bytes(),
-                max_output_bytes: self.config.max_output_bytes(),
+                max_output_bytes: self.config.max_output_bytes() - header.len(),
                 entire_file,
                 lines_before,
                 force_first_line_truncated,
@@ -519,7 +534,11 @@ impl<S: ReadSource> ReadTool<S> {
             );
             return ReadOutcome::Text {
                 rev: None,
-                body: outcome.body,
+                body: if header.is_empty() {
+                    outcome.body
+                } else {
+                    header.to_owned() + &outcome.body
+                },
                 truncated: outcome.truncated,
                 start_line: outcome.start_line,
                 end_line: outcome.end_line,

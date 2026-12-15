@@ -108,7 +108,7 @@ A session lock cannot exclude external writers. Checking and then renaming is no
 
 ### Read, then edit
 
-For a file containing `alpha\nbeta\n`, call `read` with `{"path":"notes.txt","limit":1}`. The text starts with `Revision: <rev>` (`ReadOutcome::Text.rev` in Rust). Even a partial window snapshots the full file. Pass that opaque value as `rev` to `edit`:
+For a file containing `alpha\nbeta\n`, call `read` with `{"path":"notes.txt","limit":1}`. The text starts with `Revision: <rev>` (`ReadOutcome::Text.rev` in Rust). For editable files, even a partial window snapshots the full file. Pass that opaque value as `rev` to `edit`:
 
 ```json
 {"path":"notes.txt","rev":"<rev>","edits":[{"op":"replace","range":[1,1],"text":"A"}]}
@@ -120,7 +120,7 @@ The result is `A\nbeta\n`. A compact success looks like this:
 {"status":"ok","rev":"<next-rev>","applied":1,"changed":1,"rebased":false}
 ```
 
-Use the returned revision for the next batch. `applied` counts requests in the batch; `changed` counts nontrivial splices. Identical output skips the write. Set `include_diff:true` for a unified diff. `EditTool::execute` returns a JSON value; `Tool::call` returns JSON in the output text.
+Use the returned revision for the next batch. `applied` counts requests in the batch; `changed` counts nontrivial splices. Identical output skips the write. Set `include_diff:true` for a unified diff. If the diff exceeds `EditConfig::max_diff_bytes` (default 256 KiB of UTF-8 before JSON escaping), the edit proceeds and the response replaces `diff` with a short `diff_notice` summarizing file sizes. `EditTool::execute` returns a JSON value; `Tool::call` returns JSON in the output text.
 
 Every operation uses the **same base revision**, not the previous operation's result. `range`, `source` and `ref` are 1-based inclusive whole lines including terminators. A final newline adds no empty line. `after` runs from 0 (start, after any BOM) through the line count.
 
@@ -144,7 +144,7 @@ Nonempty `replace` results inherit the range's final terminator if missing. None
 
 Batch targets must be disjoint (`AGT_EDIT_OVERLAP`). Adjacent nonempty spans are allowed. An insertion point conflicts with another point at the same position or a span touching it, **including either endpoint**. The same strict rule applies during rebase to targets and source dependencies (`copy` and `ref`).
 
-Snapshot read failures use `AGT_READ_LIMIT_EXCEEDED`, `AGT_READ_UNSUPPORTED_ENCODING`, or `AGT_READ_UNSAFE_PATH` for size limits, unsupported text, or missing trusted version information. Source I/O failures use `AGT_READ_SOURCE_FAILED`.
+If the full snapshot exceeds the edit limit or cannot be loaded as editable text, `read` tries the requested window alone. Successful text starts with `Read only (no edit revision).` and has `rev: None`. Missing trusted version information still fails with `AGT_READ_UNSAFE_PATH`. Source I/O failures while reading the window use `AGT_READ_SOURCE_FAILED`.
 
 `rebase` defaults to `true`. Only tracked changes can be replayed: each journal step must reproduce its child, and mapped spans must retain valid boundaries and identical bytes. There is no fuzzy search. Modified spans yield `AGT_EDIT_TARGET_MODIFIED`, untracked changes `AGT_EDIT_EXTERNAL_CHANGE`, and a lost CAS `AGT_EDIT_CONCURRENT_CHANGE`. Set `rebase:false` to reject any stale base. Unknown, expired, foreign or wrong-file revisions yield `AGT_EDIT_STALE_REVISION`.
 

@@ -181,26 +181,52 @@ impl Fixture {
     }
 }
 #[test]
-fn snapshot_failures_use_read_codes() {
-    for (data, expected) in [
-        ("abcde", "AGT_READ_LIMIT_EXCEEDED"),
-        ("a\rb", "AGT_READ_UNSUPPORTED_ENCODING"),
+fn session_preserves_readable_windows() {
+    let input = json!({"path":"a","limit":1});
+    let mut invalid = b"first\n".repeat(2000);
+    invalid.push(0xff);
+    for (data, cap) in [
+        (b"abcde".to_vec(), 4),
+        (b"a\rb".to_vec(), 4),
+        (invalid, 16384),
     ] {
         let f = Fixture::configured(
-            data,
+            "",
             EditConfig {
-                max_file_bytes: 4,
+                max_file_bytes: cap,
                 ..Default::default()
             },
         );
-        let input = json!({"path":"a"});
-        let ReadOutcome::Failed { code, message } = run(f.read.execute(&input)).unwrap() else {
-            panic!("expected snapshot failure")
+        fs::write(f.host.root.0.join("a"), data).unwrap();
+        let plain = ReadTool::new(f.host.clone(), ReadConfig::new()).unwrap();
+        let ReadOutcome::Text { body: expected, .. } = run(plain.execute(&input)).unwrap() else {
+            panic!()
         };
-        assert_eq!(code, expected);
-        let output = run(f.read.call(&CallContext::new(), input)).unwrap();
-        assert!(output.is_error());
-        assert_eq!(output.content(), format!("{expected}: {message}"));
+        match run(f.read.execute(&input)).unwrap() {
+            ReadOutcome::Text {
+                rev: None, body, ..
+            } => {
+                assert!(body.starts_with("Read only"));
+                assert!(body.ends_with(&expected));
+            }
+            other => panic!("expected read-only window, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn oversized_diffs_keep_the_edit_result_bounded() {
+    for data in ["x".repeat(300000), "abcdefghij\n".repeat(16000)] {
+        let f = Fixture::new(&data);
+        let result = run(f
+            .edit
+            .execute(&json!({"path":"a","rev":f.rev(),"include_diff":true,
+            "edits":[{"op":"delete","range":[1,1]}]})));
+        assert_eq!(result["status"], "ok");
+        assert_eq!(f.data(), data.split_once('\n').map_or("", |(_, rest)| rest));
+        assert!(result.get("diff").is_none());
+        assert!(result["diff_notice"].is_string());
+        assert!(result.to_string().len() < 1024);
     }
 }
 

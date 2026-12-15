@@ -81,7 +81,17 @@ For mixed line endings specify newline when wrapping. Nonconflicting changes reb
         let applied = req.edits.len();
         let mut result = json!({"status":"ok","rev":current.rev,"applied":applied,"changed":splices.len(),"rebased":rebased});
         if req.include_diff {
-            result["diff"] = Value::String(unified(req.path, &current.data, &new));
+            match unified(req.path, &current.data, &new, config.max_diff_bytes) {
+                Some(diff) => result["diff"] = Value::String(diff),
+                None => {
+                    result["diff_notice"] = json!(format!(
+                        "Diff exceeds {} bytes. Before: {} bytes. After: {} bytes.",
+                        config.max_diff_bytes,
+                        current.data.len(),
+                        new.len()
+                    ))
+                }
+            }
         }
         if new == current.data {
             return Ok(result);
@@ -119,21 +129,46 @@ For mixed line endings specify newline when wrapping. Nonconflicting changes reb
         Ok(result)
     }
 }
-// Bound line-index memory and worst-case diff search on adversarial inputs.
-// Above the threshold, use a deterministic whole-file hunk instead.
-fn unified(path: &str, old: &str, new: &str) -> String {
+// Stop both renderers before allocating an oversized diff.
+struct DiffBuffer {
+    text: String,
+    limit: usize,
+}
+
+impl std::fmt::Write for DiffBuffer {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if s.len() > self.limit - self.text.len() {
+            return Err(std::fmt::Error);
+        }
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
+fn unified(path: &str, old: &str, new: &str, limit: usize) -> Option<String> {
     use std::fmt::Write;
     if old == new {
-        return String::new();
+        return Some(String::new());
     }
+    let mut out = DiffBuffer {
+        text: String::new(),
+        limit,
+    };
     let a = old.lines().count();
     let b = new.lines().count();
+    // Bound line-index memory and worst-case diff search on adversarial inputs.
+    // Above the threshold, use a deterministic whole-file hunk instead.
     if a.saturating_add(b) <= 8192 {
-        return similar::TextDiff::from_lines(old, new)
-            .unified_diff()
-            .header(path, path)
-            .missing_newline_hint(false)
-            .to_string();
+        write!(
+            out,
+            "{}",
+            similar::TextDiff::from_lines(old, new)
+                .unified_diff()
+                .header(path, path)
+                .missing_newline_hint(false)
+        )
+        .ok()?;
+        return Some(out.text);
     }
     let range = |n: usize| {
         if n == 0 {
@@ -142,25 +177,36 @@ fn unified(path: &str, old: &str, new: &str) -> String {
             format!("1,{n}")
         }
     };
-    let mut out = format!(
+    write!(
+        out,
         "--- {path}\n+++ {path}\n@@ -{} +{} @@\n",
         range(a),
         range(b)
-    );
+    )
+    .ok()?;
     for (sign, data) in [('-', old), ('+', new)] {
         for line in data.split_inclusive('\n') {
-            let _ = write!(out, "{sign}{line}");
+            write!(out, "{sign}{line}").ok()?;
             if !line.ends_with('\n') {
-                out.push('\n');
+                out.write_char('\n').ok()?;
             }
         }
     }
-    out
+    Some(out.text)
 }
+#[test]
+fn diff_limit_counts_utf8_bytes_including_headers() {
+    for old in ["é".to_owned(), "é\n".repeat(8192)] {
+        let diff = unified("file", &old, "new", usize::MAX).unwrap();
+        assert_eq!(unified("file", &old, "new", diff.len() - 1), None);
+        assert_eq!(unified("file", &old, "new", diff.len()), Some(diff));
+    }
+}
+
 #[test]
 fn large_diff_separates_unterminated_lines() {
     let old = "a\n".repeat(8192) + "old";
-    let diff = unified("file", &old, "new");
+    let diff = unified("file", &old, "new", usize::MAX).unwrap();
     assert!(diff.ends_with("-old\n+new\n"));
 }
 

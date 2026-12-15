@@ -29,6 +29,7 @@ impl EditSession {
     pub fn new(config: EditConfig) -> std::result::Result<Self, ToolError> {
         if [
             config.max_file_bytes,
+            config.max_diff_bytes,
             config.max_edits,
             config.max_parts,
             config.max_snapshots,
