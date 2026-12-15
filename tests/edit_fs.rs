@@ -70,6 +70,7 @@ struct State {
     generation: u64,
     race: bool,
     hide: bool,
+    mismatched_stamp: bool,
 }
 impl Host {
     fn resolve(&self, path: &str) -> Option<PathBuf> {
@@ -129,7 +130,11 @@ impl EditSink for Host {
         fs::set_permissions(&temp, fs::metadata(&file).unwrap().permissions()).unwrap();
         fs::rename(temp, &file).unwrap();
         state.generation += 1;
-        Ok(Self::version(&file, &state))
+        let mut committed = Self::version(&file, &state);
+        if state.mismatched_stamp {
+            committed.stamp.push_str("-mismatch");
+        }
+        Ok(committed)
     }
 }
 struct Fixture {
@@ -311,6 +316,36 @@ fn partial_read_full_snapshot_and_rebase() {
         let err = f.apply(&rev, json!([op]));
         assert_eq!(err["code"], "AGT_EDIT_TARGET_MODIFIED", "{err}")
     }
+    let delete = json!([{"op":"delete","range":[3,3]}]);
+    let stale = run(f.edit.execute(&json!({
+        "path":"a", "rev":rev, "edits":delete, "rebase":false
+    })));
+    assert_eq!(stale["code"], "AGT_EDIT_STALE_REVISION");
+    assert_eq!(f.rev(), second["rev"]);
+    assert_eq!(f.data(), "\u{feff}new\r\na\r\nBB\r\nc\r\ndifferent\r\n");
+
+    let third = run(f.edit.execute(&json!({
+        "path":"a", "rev":rev, "edits":delete, "include_diff":true
+    })));
+    assert_eq!(third["status"], "ok", "{third}");
+    assert_eq!(third["rebased"], true);
+    assert_eq!(third["rev"], f.rev());
+    assert_eq!(f.data(), "\u{feff}new\r\na\r\nBB\r\ndifferent\r\n");
+    let diff = third["diff"].as_str().unwrap();
+    assert!(diff.contains(" BB\r\n-c\r\n different\r\n"), "{diff:?}");
+}
+
+#[test]
+fn mismatched_commit_stamp_is_unverified_even_when_bytes_match() {
+    let f = Fixture::new("original");
+    f.host.state.lock().unwrap().mismatched_stamp = true;
+    let result = f.apply(
+        &f.rev(),
+        json!([{"op":"replace","range":[1,1],"text":"updated"}]),
+    );
+    assert_eq!(result["status"], "committed_unverified");
+    assert!(result["rev"].is_null());
+    assert_eq!(f.data(), "updated");
 }
 #[test]
 fn stale_and_unverified_commits() {

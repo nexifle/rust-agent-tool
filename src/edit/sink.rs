@@ -32,10 +32,16 @@ pub enum ApplyError {
 #[crate::async_trait]
 pub trait EditSink: Send + Sync {
     /// Re-resolve and authorize an existing regular non-symlink file inside the
-    /// workspace with exactly one hard link. Under writer coordination, compare canonical identity, stamp and
-    /// raw UTF-8 bytes (including BOM) with expected and before. Only on a match,
-    /// atomically replace with after, preserving ownership and permissions, returning the new
-    /// version. A standalone check followed by rename is NOT compare-and-swap.
+    /// workspace with exactly one hard link. Under writer coordination, compare
+    /// canonical identity, stamp and raw UTF-8 bytes (including BOM) with
+    /// `expected` and `before`. Only on a match, atomically replace the file
+    /// with `after`, preserving ownership and permissions. A separate check
+    /// and rename cannot guarantee atomicity if other writers can intervene.
+    ///
+    /// Return the same canonical path and a fresh stamp. Until the next write,
+    /// [`FileBody::version`](crate::FileBody::version) must return that exact
+    /// version. A mismatch on readback yields `committed_unverified` even if
+    /// the bytes match.
     async fn compare_and_swap(
         &self,
         path: &str,
