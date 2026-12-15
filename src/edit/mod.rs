@@ -10,7 +10,7 @@ mod tool;
 pub use config::EditConfig;
 pub use registry::EditSession;
 use serde_json::{Value, json};
-pub use sink::{ApplyError, EditSink, FileVersion};
+pub use sink::{ApplyError, EditRefusal, EditSink, FileVersion};
 pub use tool::EditTool;
 type Result<T> = std::result::Result<T, Value>;
 fn error(code: &str, message: &str) -> Value {

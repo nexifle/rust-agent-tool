@@ -2,9 +2,9 @@
 //! the generation lock. As with any cooperating writer protocol, an unrelated
 //! process ignoring that lock could race the final rename.
 use rust_agent_tool::{
-    ApplyError, CallContext, EditConfig, EditSession, EditSink, EditTool, FileBody, FileMeta,
-    FileVersion, ReadConfig, ReadNode, ReadOutcome, ReadSource, ReadTool, SourceFailure, Tool,
-    async_trait,
+    ApplyError, CallContext, EditConfig, EditRefusal, EditSession, EditSink, EditTool, FileBody,
+    FileMeta, FileVersion, ReadConfig, ReadNode, ReadOutcome, ReadSource, ReadTool, SourceFailure,
+    Tool, async_trait,
 };
 use serde_json::{Value, json};
 use std::{
@@ -69,6 +69,8 @@ struct Host {
 struct State {
     generation: u64,
     race: bool,
+    refusal: Option<EditRefusal>,
+    forbidden: bool,
     hide: bool,
     mismatched_stamp: bool,
 }
@@ -92,6 +94,9 @@ impl ReadSource for Host {
         let Some(file) = self.resolve(path) else {
             return Ok(ReadNode::OutsideWorkspace);
         };
+        if state.forbidden {
+            return Ok(ReadNode::Forbidden);
+        }
         if file.is_dir() {
             return Ok(ReadNode::Directory);
         }
@@ -116,6 +121,9 @@ impl EditSink for Host {
     ) -> Result<FileVersion, ApplyError> {
         let mut state = self.state.lock().unwrap();
         let file = self.resolve(path).ok_or(ApplyError::UnsafePath)?;
+        if let Some(reason) = state.refusal.take() {
+            return Err(ApplyError::Refusal(reason));
+        }
         if state.race {
             state.generation += 1;
             fs::write(&file, "other").unwrap()
@@ -294,6 +302,62 @@ fn bounded_edit_fields_report_the_failing_index() {
 }
 
 #[test]
+fn policy_refusal_reaches_model_without_mutating_file() {
+    let f = Fixture::new("data");
+    let rev = f.rev();
+    for (reason, code, expected) in [
+        (
+            EditRefusal::Rejected {
+                message: " Edit the template instead. ".into(),
+            },
+            "AGT_EDIT_REJECTED",
+            "Edit the template instead.",
+        ),
+        (
+            EditRefusal::Rejected {
+                message: "  ".into(),
+            },
+            "AGT_EDIT_REJECTED",
+            "edit rejected",
+        ),
+        (
+            EditRefusal::Forbidden,
+            "AGT_EDIT_FORBIDDEN",
+            "permission denied",
+        ),
+        (
+            EditRefusal::NotFound {
+                message: String::new(),
+            },
+            "AGT_EDIT_NOT_FOUND",
+            "path not found",
+        ),
+    ] {
+        f.host.state.lock().unwrap().refusal = Some(reason);
+        let input = json!({"path":"a","rev":rev,"edits":[{"op":"delete","range":[1,1]}]});
+        let output = run(f.edit.call(&CallContext::new(), input)).unwrap();
+        assert!(output.is_error());
+        let result: Value = serde_json::from_str(output.content()).unwrap();
+        assert_eq!(
+            result,
+            json!({"status":"error","code":code,"message":expected})
+        );
+        assert_eq!(f.data(), "data");
+        assert_eq!(f.rev(), rev);
+    }
+}
+
+#[test]
+fn forbidden_lookup_reports_permission_denial() {
+    let f = Fixture::new("data");
+    let rev = f.rev();
+    f.host.state.lock().unwrap().forbidden = true;
+    let result = f.apply(&rev, json!([{"op":"delete","range":[1,1]}]));
+    assert_eq!(result["code"], "AGT_EDIT_FORBIDDEN");
+    assert_eq!(f.data(), "data");
+}
+
+#[test]
 fn scopes_revisions_and_checks_paths() {
     let f = Fixture::new("data");
     let rev = f.rev();
@@ -308,7 +372,7 @@ fn scopes_revisions_and_checks_paths() {
     for (path, code) in [
         ("../a", "AGT_EDIT_UNSAFE_PATH"),
         ("dir", "AGT_EDIT_UNSAFE_PATH"),
-        ("missing", "AGT_EDIT_IO_ERROR"),
+        ("missing", "AGT_EDIT_NOT_FOUND"),
         ("other", "AGT_EDIT_STALE_REVISION"),
     ] {
         assert_eq!(attempt(path)["code"], code)

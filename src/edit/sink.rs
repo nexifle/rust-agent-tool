@@ -16,12 +16,32 @@ impl FileVersion {
         }
     }
 }
+/// An expected host refusal. Messages are shown to the model, so include
+/// only guidance that the current principal is allowed to see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditRefusal {
+    /// The requested file does not exist.
+    NotFound {
+        /// A blank reason defaults to "path not found".
+        message: String,
+    },
+    /// The principal lacks permission.
+    Forbidden,
+    /// A host policy prevents this edit, for example a pending approval.
+    Rejected {
+        /// A blank reason defaults to "edit rejected".
+        message: String,
+    },
+}
+
 /// A rejected commit. The host must leave the file untouched on error.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyError {
+    /// Report a policy decision or permission denial to the model.
+    Refusal(EditRefusal),
     /// The expected file, bytes or generation changed.
     ConcurrentChange,
-    /// Containment, authorization, symlink or file-type checks failed.
+    /// Containment, symlink or file-type checks failed.
     UnsafePath,
     /// Owner, group or mode could not be preserved.
     Metadata,

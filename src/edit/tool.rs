@@ -1,5 +1,5 @@
 use super::{
-    ApplyError, EditSession, EditSink, Result, compile, error, input,
+    ApplyError, EditRefusal, EditSession, EditSink, Result, compile, error, input,
     registry::{self, Registry},
 };
 use crate::{
@@ -52,8 +52,12 @@ For mixed line endings specify newline when wrapping. Nonconflicting changes reb
                     .load(&*file.body, file.byte_len, 64 * 1024, Vec::new())
                     .await
             }
-            Ok(ReadNode::Absent) | Err(_) => Err(error("IO_ERROR", "Cannot open file")),
-            _ => Err(error("UNSAFE_PATH", "Expected an authorized regular file")),
+            Ok(ReadNode::Absent) => Err(error("NOT_FOUND", "path not found")),
+            Ok(ReadNode::Forbidden) => Err(error("FORBIDDEN", "permission denied")),
+            Err(_) => Err(error("IO_ERROR", "Cannot open file")),
+            Ok(ReadNode::Directory | ReadNode::OutsideWorkspace) => {
+                Err(error("UNSAFE_PATH", "Expected an authorized regular file"))
+            }
         }
     }
     async fn transaction(&self, input: &Value) -> Result<Value> {
@@ -109,10 +113,13 @@ For mixed line endings specify newline when wrapping. Nonconflicting changes reb
             .compare_and_swap(req.path, &current.version, &current.data, &new)
             .await
             .map_err(|e| match e {
+                ApplyError::Refusal(reason) => refusal_error(reason),
                 ApplyError::ConcurrentChange => {
                     error("CONCURRENT_CHANGE", "File changed before commit")
                 }
-                ApplyError::UnsafePath => error("UNSAFE_PATH", "Commit not authorized"),
+                ApplyError::UnsafePath => {
+                    error("UNSAFE_PATH", "Expected an authorized regular file")
+                }
                 ApplyError::Metadata => error("METADATA_ERROR", "Cannot preserve file metadata"),
                 ApplyError::Io => error("IO_ERROR", "Commit failed"),
             })?;
@@ -129,6 +136,24 @@ For mixed line endings specify newline when wrapping. Nonconflicting changes reb
         Ok(result)
     }
 }
+
+fn refusal_error(reason: EditRefusal) -> Value {
+    let (code, message, fallback) = match reason {
+        EditRefusal::Forbidden => return error("FORBIDDEN", "permission denied"),
+        EditRefusal::NotFound { message } => ("NOT_FOUND", message, "path not found"),
+        EditRefusal::Rejected { message } => ("REJECTED", message, "edit rejected"),
+    };
+    let message = message.trim();
+    error(
+        code,
+        if message.is_empty() {
+            fallback
+        } else {
+            message
+        },
+    )
+}
+
 // Stop both renderers before allocating an oversized diff.
 struct DiffBuffer {
     text: String,

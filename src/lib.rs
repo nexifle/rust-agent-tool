@@ -79,7 +79,7 @@ mod tool;
 pub mod write;
 
 pub use async_trait::async_trait;
-pub use edit::{ApplyError, EditConfig, EditSession, EditSink, EditTool, FileVersion};
+pub use edit::{ApplyError, EditConfig, EditRefusal, EditSession, EditSink, EditTool, FileVersion};
 pub use error::{ErrorCode, ToolError};
 #[cfg(feature = "runner")]
 pub use exec::StdRunner;
