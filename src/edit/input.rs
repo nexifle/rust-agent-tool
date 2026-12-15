@@ -145,9 +145,7 @@ pub(super) fn parse<'a>(input: &'a Value, config: &EditConfig) -> Result<Request
             invalid("Expected path, rev, edits and optional rebase, newline, include_diff")
         }
     })?;
-    if req.path.is_empty() || req.path.contains('\0') {
-        return Err(invalid("Invalid path"));
-    }
+    crate::path::check_model_path(req.path).map_err(|_| invalid("Invalid path"))?;
     Ok(req)
 }
 
@@ -189,4 +187,44 @@ pub(super) fn schema(config: &EditConfig) -> Value {
     ];
     json!({"type":"object","additionalProperties":false,"required":["path","rev","edits"],"properties":{
 "path":{"type":"string","minLength":1},"rev":{"type":"string","minLength":1},"edits":{"type":"array","minItems":1,"maxItems":config.max_edits,"items":{"oneOf":operations}},"rebase":{"type":"boolean","default":true},"newline":{"type":"string","enum":["auto","lf","crlf"]},"include_diff":{"type":"boolean","default":false}}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path::MAX_MODEL_PATH_BYTES;
+
+    fn validate(path: &str) -> Result<()> {
+        let input = json!({"path":path,"rev":"r","edits":[{"op":"delete","range":[1,1]}]});
+        parse(&input, &EditConfig::default()).map(|_| ())
+    }
+
+    #[test]
+    fn rejects_whitespace_only_paths() {
+        assert_eq!(
+            validate("   ").unwrap_err()["code"],
+            "AGT_EDIT_INVALID_REQUEST"
+        );
+    }
+
+    #[test]
+    fn rejects_padded_paths_without_trimming() {
+        for path in [" a", "a\n"] {
+            assert_eq!(
+                validate(path).unwrap_err()["code"],
+                "AGT_EDIT_INVALID_REQUEST"
+            );
+        }
+        validate("a b").unwrap();
+    }
+
+    #[test]
+    fn limits_paths_by_utf8_bytes() {
+        let path = "é".repeat(MAX_MODEL_PATH_BYTES / 2);
+        validate(&path).unwrap();
+        assert_eq!(
+            validate(&(path + "a")).unwrap_err()["code"],
+            "AGT_EDIT_INVALID_REQUEST"
+        );
+    }
 }
