@@ -14,13 +14,13 @@ Version 0.1 is not a stable API. Expect breaks before 1.0.
 
 ```toml
 [dependencies]
-rust-agent-tool = "0.1.0"
+rust-agent-tool = "0.2.0"
 ```
 
 The optional `runner` feature adds `StdRunner`, a reference process runner:
 
 ```toml
-rust-agent-tool = { version = "0.1.0", features = ["runner"] }
+rust-agent-tool = { version = "0.2.0", features = ["runner"] }
 ```
 
 MSRV is 1.99.1 (edition 2024). The crate contains no `unsafe` code.
@@ -60,7 +60,7 @@ assert_eq!(echo.spec().name(), "echo");
 
 `ToolSpec::new` rejects an empty name, whitespace in the name, an empty description, and an input schema that is not a JSON object. A host capability is stored on the tool at construction. It is not an argument of `Tool::call`.
 
-`ToolOutput::error_text` is an operational failure the model should see. `Err(ToolError)` is a contract failure the host must handle (`AGT_INPUT_INVALID`, `AGT_SPEC_INVALID`). Operational codes (`AGT_READ_*`, `AGT_EXEC_*`, `AGT_WRITE_*`, `AGT_EDIT_*`) stay in the output text. Published codes are not renamed.
+`ToolOutput::error_text` is an operational failure the model should see. `Err(ToolError)` is a contract failure the host must handle (`AGT_INPUT_INVALID`, `AGT_SPEC_INVALID`). Operational codes (`AGT_READ_*`, `AGT_EXEC_*`, `AGT_WRITE_*`, `AGT_EDIT_*`) stay in the output text.
 
 ## Tools
 
@@ -69,13 +69,92 @@ assert_eq!(echo.spec().name(), "echo");
 | `ReadTool` | `ReadSource` | Open paths. The host canonicalizes and checks containment before `ReadNode::File`. |
 | `ExecTool` | `ExecCwd`, `ExecRunner`, optional job, env, and spill hooks | Spawn a process, unless the `runner` feature is enabled. |
 | `WriteTool` | `WriteSink` | Create directories or write bytes. |
-| `EditTool` | `EditSource`, `EditSink` | Replace a region. The sink compare-and-swap closes the read-then-write race. |
+| `EditTool` | `ReadSource` + `EditSink`, shared `EditSession` | Open or commit files. The host provides atomic compare-and-swap. |
 
 `path_is_within` compares two already-canonical paths and does not touch the disk. The crate does not list directories, decode or resize images, or count tokens.
 
 `async_trait` is re-exported. Implementors do not need their own dependency on that crate.
 
 Full API: <https://docs.rs/rust-agent-tool>.
+
+## Migrating to snapshot edits (breaking)
+
+Replace `oldText`/`newText` requests with a read followed by a nonempty batch of line operations. Register the new tool schemas and parse edit results as JSON. Unknown fields are rejected. Keep `WriteTool` for whole-file writes.
+
+### Host setup
+
+```rust
+use rust_agent_tool::{EditConfig, EditSession, EditSink, EditTool, ReadConfig,
+                      ReadSource, ReadTool, ToolError};
+
+fn tools<H: ReadSource + EditSink + Clone>(host: H)
+    -> Result<(ReadTool<H>, EditTool<H>), ToolError>
+{
+    let session = EditSession::new(EditConfig::default())?;
+    let read = ReadTool::new(host.clone(), ReadConfig::new())?.with_session(session.clone());
+    let edit = EditTool::new(host, session)?;
+    Ok((read, edit))
+}
+```
+
+Share the same backing store and one session per workspace, principal and agent session. Calls serialize through the session, including host I/O. Hooks must not re-enter it.
+
+1. In `ReadSource::lookup`, resolve, authorize and check containment. Return an immutable view whose size, bytes and `FileBody::version()` agree. Return `Some(FileVersion::new(canonical_path, stamp))` with one canonical key across aliases and a unique generation incorporating file identity. Change it even on a same-byte rewrite or restoration. A content hash is not enough.
+2. Coordinate **all writers**, including `WriteSink` and other sessions, under the same generation and commit protocol. In `EditSink::compare_and_swap(path, expected, before, after)`, re-resolve and authorize an existing regular, non-symlink file inside the workspace with exactly one hard link. Compare canonical identity, generation and raw bytes including any UTF-8 BOM. On mismatch return `ApplyError::ConcurrentChange`. Only on a match, atomically replace the file, preserve owner, group and mode, and return a fresh version. Leave the file untouched on error.
+
+For policy denials, keep using `ApplyError::Refusal(EditRefusal::Rejected { message })` in `compare_and_swap`. The model receives `AGT_EDIT_REJECTED` and the trimmed message, or `edit rejected` if blank. Include only guidance safe to show the model. Permission denials and missing files use `EditRefusal::Forbidden` and `EditRefusal::NotFound { message }`. Both lookup and commit report these as `AGT_EDIT_FORBIDDEN` and `AGT_EDIT_NOT_FOUND`. Use `ApplyError::UnsafePath` for containment, symlink and file-type failures, including the previous `OutsideWorkspace` and `IsDirectory` cases.
+
+Until the next write, `FileBody::version()` must return the exact canonical path and stamp returned by `compare_and_swap`. A mismatch on readback yields `committed_unverified` even if the bytes match.
+
+A session lock cannot exclude external writers. Checking and then renaming is not CAS if another process can write in between. Use storage with conditional updates or exclude uncoordinated writers; a post-commit read cannot prevent a lost update.
+
+### Read, then edit
+
+For a file containing `alpha\nbeta\n`, call `read` with `{"path":"notes.txt","limit":1}`. The text starts with `Revision: <rev>` (`ReadOutcome::Text.rev` in Rust). For editable files, even a partial window snapshots the full file. Pass that opaque value as `rev` to `edit`:
+
+```json
+{"path":"notes.txt","rev":"<rev>","edits":[{"op":"replace","range":[1,1],"text":"A"}]}
+```
+
+The result is `A\nbeta\n`. A compact success looks like this:
+
+```json
+{"status":"ok","rev":"<next-rev>","applied":1,"changed":1,"rebased":false}
+```
+
+Use the returned revision for the next batch. `applied` counts requests in the batch; `changed` counts nontrivial splices. Identical output skips the write. Set `include_diff:true` for a unified diff. If the diff exceeds `EditConfig::max_diff_bytes` (default 256 KiB of UTF-8 before JSON escaping), the edit proceeds and the response replaces `diff` with a short `diff_notice` summarizing file sizes. `EditTool::execute` returns a JSON value; `Tool::call` returns JSON in the output text.
+
+Every operation uses the **same base revision**, not the previous operation's result. `range`, `source` and `ref` are 1-based inclusive whole lines including terminators. A final newline adds no empty line. `after` runs from 0 (start, after any BOM) through the line count.
+
+| Example element of `edits` | Effect |
+| --- | --- |
+| `{"op":"replace","range":[1,2],"text":"A"}` | Replace lines 1–2. |
+| `{"op":"delete","range":[2,2]}` | Remove line 2. |
+| `{"op":"insert","after":0,"text":"title"}` | Insert at the start. |
+| `{"op":"copy","source":[1,1],"after":2}` | Insert a copy of line 1 after line 2. |
+| `{"op":"substitute","range":[1,2],"from":"alpha","to":"A","expect":1}` | Replace literal, non-overlapping matches. `from` must be nonempty and the count must equal positive `expect`, or the precondition fails. |
+| `{"op":"wrap","range":[1,2],"before":"{","indent":2,"after":"}"}` | Put a line before and after the indented range. |
+| `{"op":"compose","range":[1,2],"parts":[{"ref":[2,2],"indent":2},{"text":"end\n"}]}` | Replace with concatenated parts. No implicit separators or final newline repair. |
+
+`indent` adds 0–256 spaces to nonblank source lines (default 0). References preserve source endings. `newline` normalizes LF and CRLF in literals, including `from` and `to`. Default `auto` uses CRLF for CRLF files and LF otherwise; for mixed endings specify `lf` or `crlf` when generating newlines. Files must be UTF-8; preserve the BOM and avoid NUL and bare CR.
+
+`wrap` requires `before` and `after` strings (no `prefix`/`suffix`). Each must be a nonempty single line: one optional trailing LF or CRLF is ignored; any remaining CR, LF or NUL is invalid. Spaces are literal. The opener uses the newline policy; mixed files require explicit `lf` or `crlf`. The target keeps its original line endings and blank lines. If unterminated, it gets a policy separator before the closer. The closer takes the target’s exact final terminator, or none at unterminated EOF. Use `compose` for literal concatenation.
+
+Nonempty `replace` results inherit the range's final terminator if missing. Nonempty `insert` and `copy` add a separator at unterminated EOF and supply a missing trailing newline before existing text or after a terminated line.
+
+### Conflicts and retention
+
+Batch targets must be disjoint (`AGT_EDIT_OVERLAP`). Adjacent nonempty spans are allowed. An insertion point conflicts with another point at the same position or a span touching it, **including either endpoint**. The same strict rule applies during rebase to targets and source dependencies (`copy` and `ref`).
+
+If the full snapshot exceeds the edit limit or cannot be loaded as editable text, `read` tries the requested window alone. Successful text starts with `Read only (no edit revision).` and has `rev: None`. Missing trusted version information still fails with `AGT_READ_UNSAFE_PATH`. Source I/O failures while reading the window use `AGT_READ_SOURCE_FAILED`.
+
+`rebase` defaults to `true`. Only tracked changes can be replayed: each journal step must reproduce its child, and mapped spans must retain valid boundaries and identical bytes. There is no fuzzy search. Modified spans yield `AGT_EDIT_TARGET_MODIFIED`, untracked changes `AGT_EDIT_EXTERNAL_CHANGE`, and a lost CAS `AGT_EDIT_CONCURRENT_CHANGE`. Set `rebase:false` to reject any stale base. Unknown, expired, foreign or wrong-file revisions yield `AGT_EDIT_STALE_REVISION`.
+
+`conflict` and `error` results include `code` (always prefixed with `AGT_EDIT_`), `message` and, when applicable, a zero-based `edit_index`. No partial batch is published. Read again and rebuild conflicting edits. **`committed_unverified` means the host committed but verification failed.** `rev` is null; inspect a fresh read before doing anything else. Do not retry blindly.
+
+`EditConfig` defaults to 128 snapshots and 128 MiB of file and journal payload across the session. FIFO eviction drops unreachable journal entries and keeps the newest snapshot. The default limit is 16 MiB each for a file, expanded batch and result, 256 edits per batch and 1,024 parts per `compose`.
+
+See the [edit integration tests](tests/edit_fs.rs).
 
 ## License
 

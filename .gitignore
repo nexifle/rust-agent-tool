@@ -26,3 +26,7 @@ plans/
 
 # Local LLM benchmark, not part of the published crate
 benchmark/
+
+# Local verification scripts and reports
+/verification/
+/examples/srte.rs

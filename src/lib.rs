@@ -22,20 +22,15 @@
 //! [`WriteSink::prepare`] and performs it in [`WriteSink::write`]. The SDK keeps
 //! no session memory of earlier writes and holds no path lock.
 //!
-//! A region of an existing file is replaced only through two host hooks:
-//! [`EditSource::open`] returns the whole file as raw bytes and [`EditSink::apply`]
-//! performs a compare-and-swap write. The SDK does not call `std::fs`, does not
-//! open, create, truncate, or canonicalize a path, and does not create a file.
-//! The host owns resolution, containment, atomic replacement, and every
-//! permission decision, and the compare-and-swap in [`EditSink::apply`] is what
-//! closes the read-then-write race. The SDK keeps no session memory of earlier
-//! reads and holds no path lock.
+//! For snapshot edits, share an [EditSession] between [ReadTool::with_session]
+//! and [EditTool::new]. The host provides immutable [FileBody::version] views,
+//! authorization, containment and atomic [EditSink::compare_and_swap].
 //!
 //! The crate does not list directories, decode or resize images, or count
 //! tokens. An [`Err`] carrying a [`ToolError`] is only a contract failure
 //! ([`ErrorCode::InputInvalid`] or [`ErrorCode::SpecInvalid`]). Operational read
 //! codes (`AGT_READ_*`), exec codes (`AGT_EXEC_*`), write codes (`AGT_WRITE_*`),
-//! and edit codes (`AGT_EDIT_*`) appear in [`ToolOutput`] text, not in
+//! and structured edit codes (`AGT_EDIT_*`) appear in [`ToolOutput`] text, not in
 //! [`ErrorCode`].
 
 //!
@@ -84,10 +79,7 @@ mod tool;
 pub mod write;
 
 pub use async_trait::async_trait;
-pub use edit::{
-    EditCeilings, EditConfig, EditFile, EditOutcome, EditPermit, EditRefusal, EditSink, EditSource,
-    EditTool, MatchMode, MatchTier, NewlinePolicy,
-};
+pub use edit::{ApplyError, EditConfig, EditRefusal, EditSession, EditSink, EditTool, FileVersion};
 pub use error::{ErrorCode, ToolError};
 #[cfg(feature = "runner")]
 pub use exec::StdRunner;

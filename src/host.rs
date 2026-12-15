@@ -1,9 +1,7 @@
-//! The one failure type shared by every host hook.
+//! Unexpected host failure in the exec tool.
 //!
 //! [`HostFailure`] carries a human-readable message and no `AGT_` code, because
-//! the tool layer adds the code that tells the model what to do next. The exec
-//! tool and the edit tool both use it, so a host that implements several hooks
-//! writes one error adapter, not one per tool.
+//! the tool layer adds the code that tells the model what to do next.
 
 /// Unexpected failure inside a host hook.
 #[derive(Debug, Clone, PartialEq, Eq)]

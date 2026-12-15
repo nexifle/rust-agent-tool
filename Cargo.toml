@@ -1,6 +1,6 @@
 [package]
 name = "rust-agent-tool"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99.1"
 description = "Agent tool contract with host-injected read, exec, write, and edit tools."
@@ -18,10 +18,13 @@ exclude = [
 ]
 
 [dependencies]
+async-lock = "3.5.0"
 async-trait = "0.1.92"
+getrandom = "0.4.4"
 process-wrap = { version = "10.0.1", optional = true, default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+similar = "3.3.0"
 
 [lints.rust]
 missing_docs = "deny"

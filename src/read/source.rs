@@ -108,6 +108,12 @@ impl FileMeta {
 /// safe to call [`FileBody::read_at`] more than once.
 #[async_trait]
 pub trait FileBody: Send + Sync {
+    /// Required for snapshot editing. Only provide a version for an authorized
+    /// regular non-symlink file with one link within the workspace. Reads
+    /// must return the immutable bytes of this exact generation.
+    fn version(&self) -> Option<crate::FileVersion> {
+        None
+    }
     /// Read at most `max` bytes starting at absolute byte offset `at`.
     ///
     /// Reading past EOF returns a short buffer, not an error. A short non-empty
