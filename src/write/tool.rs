@@ -91,9 +91,9 @@ impl<S: WriteSink> WriteTool<S> {
     ///
     /// The checks run in this order, and the first match wins:
     ///
-    /// 1. [`parse_input`] rejects unusable model JSON with
+    /// 1. `parse_input` rejects unusable model JSON with
     ///    [`crate::ErrorCode::InputInvalid`]. Neither hook runs.
-    /// 2. [`check_content`] runs on the original model string. A rejection is
+    /// 2. `check_content` runs on the original model string. A rejection is
     ///    [`WriteOutcome::Failed`] and neither hook runs.
     /// 3. [`WriteSink::prepare`] receives the path and the original content. A
     ///    refusal or an unexpected failure is [`WriteOutcome::Failed`] and
