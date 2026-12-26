@@ -19,7 +19,7 @@ impl<H: ReadSource + EditSink> EditTool<H> {
     pub fn new(host: H, session: EditSession) -> std::result::Result<Self, ToolError> {
         let spec = ToolSpec::new(
             "edit",
-            r#"Edit an existing UTF-8 file atomically. Read first. Use its Revision as rev and original 1-based inclusive line numbers throughout the batch.
+            r#"Edit an existing UTF-8 file atomically. Read first. Use its Revision as rev and original 1-based inclusive line numbers throughout the batch. Every operation uses that one base snapshot. Each `rev` identifies a snapshot; its line numbers refer to that snapshot. After an edit, do not reuse the old line numbers with the new `rev`. Keep using the original `rev` for targets the other edits did not change (default rebase maps those coordinates), or read again to get fresh line numbers.
 Generate only new text. Reference existing lines:
 - To enclose a block, use ONE wrap with the full opening and closing lines. It handles line breaks and adds indent spaces to nonblank lines. Example:
 {"op":"wrap","range":[2,5],"before":"try {","after":"}","indent":2}
@@ -27,7 +27,8 @@ Generate only new text. Reference existing lines:
 {"op":"compose","range":[2,5],"parts":[{"ref":[4,5]},{"ref":[2,3]}]}
 - Use copy to duplicate lines, substitute for exactly expect literal matches, replace for new content (preserves a final terminator).
 Keep target ranges disjoint. To insert or copy before line N use after N-1 (0 at start). Each insertion point must be unique and outside every other target, including both boundaries. For target [2,5], after 1 through 5 conflict. Merge touching insertions into the target with wrap or compose.
-For mixed line endings specify newline when wrapping. Nonconflicting changes rebase by default. On conflict reread and revise the batch. Keep include_diff off unless needed."#,
+For mixed line endings specify newline when wrapping. Nonconflicting changes rebase by default. On conflict reread and revise the batch. A result may include a bounded `changes` list: `read_required:true` means new coordinates cannot be stated safely, and `changes_truncated:true` or `unchanged_truncated:true` mean entries were omitted. Never infer coordinates that were not reported; read again for exact lines. Keep include_diff off unless needed.
+For conflict/error results, follow `next`. `revise`: correct the whole batch using coordinates for the rev you name; `read_target`/`read_file`: reread before deciding; `stop`: do not retry. `field` is optional, relative to `edits[edit_index]` or the request root ("" means the object). For `substitute`, narrow the range; never raise `expect` just to fit. `committed_unverified` means the write succeeded: `next: verify` requires a fresh read before deciding; never blindly resend."#,
             input::schema(&session.config),
         )?;
         Ok(Self {
@@ -80,10 +81,27 @@ For mixed line endings specify newline when wrapping. Nonconflicting changes reb
             ));
         }
         let events = registry.chain(&base, &current)?;
-        let splices = compile::batch(&base, &current, &events, &req, config)?;
-        let new = compile::apply(&current.data, &splices, config.max_file_bytes)?;
+        let compiled = compile::batch(&base, &current, &events, &req, config)?;
+        let new = compile::apply(&current.data, &compiled.splices, config.max_file_bytes)?;
         let applied = req.edits.len();
-        let mut result = json!({"status":"ok","rev":current.rev,"applied":applied,"changed":splices.len(),"rebased":rebased});
+        let noop = new == current.data;
+        let meta = compile::metadata(
+            &new,
+            &compiled.changed,
+            rebased,
+            noop,
+            &compiled.unchanged,
+            compiled.unchanged_total,
+        );
+        let changed_count = compiled.splices.len();
+        let splices = compiled.splices;
+        let mut result = json!({"status":"ok","rev":current.rev,"applied":applied,"changed":changed_count,"rebased":rebased,"lines":super::data_lines(&new)});
+        if let Value::Object(map) = &mut result {
+            map.extend(meta);
+        }
+        if noop {
+            result["noop"] = json!(true);
+        }
         if req.include_diff {
             match unified(req.path, &current.data, &new, config.max_diff_bytes) {
                 Some(diff) => result["diff"] = Value::String(diff),
@@ -97,16 +115,16 @@ For mixed line endings specify newline when wrapping. Nonconflicting changes reb
                 }
             }
         }
-        if new == current.data {
+        if noop {
             return Ok(result);
         }
         if !registry::valid(&new)
             || new.starts_with('\u{feff}') != current.data.starts_with('\u{feff}')
         {
-            return Err(error(
-                "PRECONDITION_FAILED",
-                "Candidate changes encoding or BOM",
-            ));
+            let mut e = error("PRECONDITION_FAILED", "Candidate changes encoding or BOM");
+            e["reason"] = json!("bom_changed");
+            e["next"] = json!("revise");
+            return Err(e);
         }
         let committed = self
             .host
@@ -123,13 +141,37 @@ For mixed line endings specify newline when wrapping. Nonconflicting changes reb
                 ApplyError::Metadata => error("METADATA_ERROR", "Cannot preserve file metadata"),
                 ApplyError::Io => error("IO_ERROR", "Commit failed"),
             })?;
-        if committed.canonical_path != current.version.canonical_path
-            || committed == current.version
-            || !matches!(self.load(req.path,&registry).await,Ok((version,data)) if version==committed&&data==new)
-        {
-            return Ok(
-                json!({"status":"committed_unverified","rev":null,"applied":applied,"warnings":["Commit succeeded but verification failed. Read again before editing."]}),
-            );
+        // F1.5: the single successful CAS is verified once. Causes 1-2 are
+        // decided from the CAS result before any readback lookup; only a
+        // matching readback publishes a revision.
+        let failure = if committed.canonical_path != current.version.canonical_path {
+            Some("canonical_path_changed")
+        } else if committed == current.version {
+            Some("stamp_unchanged")
+        } else {
+            match self.load(req.path, &registry).await {
+                Ok((version, data)) => {
+                    if version != committed {
+                        Some("version_mismatch")
+                    } else if data != new {
+                        Some("content_mismatch")
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => Some("readback_failed"),
+            }
+        };
+        if let Some(reason) = failure {
+            return Ok(json!({
+                "status":"committed_unverified",
+                "rev":null,
+                "applied":applied,
+                "warnings":["Commit succeeded but verification failed. Read again before editing."],
+                "committed":true,
+                "reason":reason,
+                "next":"verify"
+            }));
         }
         let head = registry.store(committed, new, Some(current.rev.clone()), splices);
         result["rev"] = json!(head.rev);

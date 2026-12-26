@@ -1,7 +1,7 @@
 use super::{
     EditConfig, FileVersion, Result,
     compile::{Splice, apply},
-    error, limit,
+    error, limit_exceeded,
 };
 use crate::{FileBody, ToolError};
 use async_lock::{Mutex, MutexGuard};
@@ -184,7 +184,12 @@ impl Registry {
             .filter(|v| !v.canonical_path.is_empty() && !v.stamp.is_empty())
             .ok_or_else(|| error("UNSAFE_PATH", "A trusted file version is required"))?;
         if len > self.config.max_file_bytes as u64 {
-            return Err(limit());
+            return Err(limit_exceeded(
+                "file",
+                self.config.max_file_bytes,
+                len,
+                "stop",
+            ));
         }
         bytes.reserve_exact(len as usize - bytes.len());
         while bytes.len() < len as usize {
@@ -236,7 +241,9 @@ fn eviction_drops_unreachable_journal_with_parent() {
     let input = json!({"path":"a", "rev":base.rev,
         "edits":[{"op":"replace", "range":[1,1], "text":"abcd"}]});
     let request = super::input::parse(&input, &config).unwrap();
-    let journal = super::compile::batch(&base, &base, &[], &request, &config).unwrap();
+    let journal = super::compile::batch(&base, &base, &[], &request, &config)
+        .unwrap()
+        .splices;
     let head = registry.store(
         FileVersion::new("a", "2"),
         "abcd".into(),

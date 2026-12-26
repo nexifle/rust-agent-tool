@@ -340,7 +340,7 @@ fn policy_refusal_reaches_model_without_mutating_file() {
         let result: Value = serde_json::from_str(output.content()).unwrap();
         assert_eq!(
             result,
-            json!({"status":"error","code":code,"message":expected})
+            json!({"status":"error","code":code,"message":expected,"next":"stop"})
         );
         assert_eq!(f.data(), "data");
         assert_eq!(f.rev(), rev);

@@ -119,10 +119,24 @@ For a file containing `alpha\nbeta\n`, call `read` with `{"path":"notes.txt","li
 The result is `A\nbeta\n`. A compact success looks like this:
 
 ```json
-{"status":"ok","rev":"<next-rev>","applied":1,"changed":1,"rebased":false}
+{"status":"ok","rev":"<next-rev>","applied":1,"changed":1,"rebased":false,"lines":2}
 ```
 
-Use the returned revision for the next batch. `applied` counts requests in the batch; `changed` counts nontrivial splices. Identical output skips the write. Set `include_diff:true` for a unified diff. If the diff exceeds `EditConfig::max_diff_bytes` (default 256 KiB of UTF-8 before JSON escaping), the edit proceeds and the response replaces `diff` with a short `diff_notice` summarizing file sizes. `EditTool::execute` returns a JSON value; `Tool::call` returns JSON in the output text.
+The replace changed bytes inside the same row span `[1,1]`, so it is a stationary
+equal-span change and `changes` is omitted; the edit still succeeds.
+
+For an 11-line file, an edit that inserts 5 lines before old line 1 and a later edit that reuses the original revision for old line 11 (now result line 16):
+
+```jsonl
+{"path":"f","rev":"r0","edits":[{"op":"insert","after":0,"text":"x1\nx2\nx3\nx4\nx5"}]}
+{"status":"ok","rev":"r1","applied":1,"changed":1,"rebased":false,"lines":16,"changes":[{"i":0,"old_after":0,"new":[1,5]}]}
+{"path":"f","rev":"r0","edits":[{"op":"replace","range":[11,11],"text":"marker"}]}
+{"status":"ok","rev":"r2","applied":1,"changed":1,"rebased":true,"lines":16,"changes":[{"i":0,"old":[11,11],"new":[16,16]}]}
+```
+
+A revision identifies the snapshot its line numbers refer to. After a successful edit, either read again to obtain line numbers for the new snapshot, or keep using the original revision for targets that the edit did not change: default rebase maps those old coordinates through the recorded changes. Never pair old line numbers with a new revision; an insertion before them would silently target different lines. `applied` counts requests in the batch. `changed` counts requests whose replacement differs from the bytes they target, measured per request before apply, so changes that cancel each other out still count. A request whose replacement equals its targeted bytes is skipped and its 0-based batch index goes into `unchanged` (first 8 indices only, plus `unchanged_truncated:true` when more were skipped). `noop:true` means the batch left the file bytes unchanged, for example on `a\na\nb\n` deleting line 1 and inserting `a` after line 2: `changed` may still be positive, `rev` stays the head revision and nothing is written; a no-op omits `changes` entirely. `noop`, `unchanged`, `unchanged_truncated` and `changes_truncated` are omitted when not applicable. `lines` counts the result snapshot on success and the base snapshot (`rev`) on a compile-time `INVALID_RANGE`.
+
+On a non-noop success, `changes` maps the eligible changed operations in 0-based input-index order (`i`). Each entry gives the old side (`old:[a,b]` in base rows, or `old_after:n` for an insert/copy point) and, when it is a whole result row span measured from the actual result bytes, the new side (`new:[c,d]` in result rows, or `new_after:m` for a deletion). If the payload merges with a neighbouring row or a previous edit left the preceding row unterminated, the entry reports only `i`, the old side and `read_required:true`, never a fabricated `new`/`new_after`. Stationary equal-span edits are omitted unless the batch was rebased (`rebased:true` includes all changed operations) or `read_required` applies. At most the first 8 eligible entries are reported; `changes_truncated:true` marks omitted eligible entries. `changes` and `unchanged` share a 2048-byte compact JSON budget including markers: entries are dropped from the tail of `changes` first, and from `unchanged` only once `changes` is empty, never cut mid-entry. Set `include_diff:true` for a unified diff. If the diff exceeds `EditConfig::max_diff_bytes` (default 256 KiB of UTF-8 before JSON escaping), the edit proceeds and the response replaces `diff` with a short `diff_notice` summarizing file sizes. `EditTool::execute` returns a JSON value; `Tool::call` returns JSON in the output text.
 
 Every operation uses the **same base revision**, not the previous operation's result. `range`, `source` and `ref` are 1-based inclusive whole lines including terminators. A final newline adds no empty line. `after` runs from 0 (start, after any BOM) through the line count.
 
@@ -153,6 +167,48 @@ If the full snapshot exceeds the edit limit or cannot be loaded as editable text
 `conflict` and `error` results include `code` (always prefixed with `AGT_EDIT_`), `message` and, when applicable, a zero-based `edit_index`. No partial batch is published. Read again and rebuild conflicting edits. **`committed_unverified` means the host committed but verification failed.** `rev` is null; inspect a fresh read before doing anything else. Do not retry blindly.
 
 `EditConfig` defaults to 128 snapshots and 128 MiB of file and journal payload across the session. FIFO eviction drops unreachable journal entries and keeps the newest snapshot. The default limit is 16 MiB each for a file, expanded batch and result, 256 edits per batch and 1,024 parts per `compose`.
+
+### Recovery diagnostics (F1.4)
+
+Every `error` and `conflict` result carries `next`; the ambiguous codes also carry a `reason`, and a cause that names a place carries `field`:
+
+| Field | Values |
+| --- | --- |
+| `next` | `revise` (fix the request and resend), `read_target` (the target changed: read it again), `read_file` (revision stale or the file changed outside the session), `stop` (do not resend: missing, forbidden, rejected, unsafe path, unsupported encoding, metadata or I/O failure, internal error, file over the limit) |
+| `field` | Optional. The request path that failed, relative to `edits[edit_index]` when `edit_index` is present and to the request root otherwise. Closed tokens only: `""` (the containing object itself), `path`, `rev`, `edits`, `rebase`, `newline`, `include_diff`, then `op`, `text`, `range`, `after`, `source`, `from`, `to`, `expect`, `before`, `indent`, `parts`, or a compose part `parts[k]`, `parts[k].text`, `parts[k].ref`, `parts[k].indent`. It never echoes an unknown key, a request value, a line or a message |
+| `reason` | `OVERLAP`: `same_point`, `touching_boundary`, `intersection`; `PRECONDITION_FAILED`: `match_count`, `bom_changed`; `LIMIT_EXCEEDED`: `file`, `batch`, `output`, `literal` |
+
+`LIMIT_EXCEEDED` carries `limit_bytes` and, when the check measured one size, `actual_bytes` (`file`, `output`, `literal`). A `batch` overflow is a running budget: it reports `limit_bytes` and no `actual_bytes`.
+
+`next` is a suggestion and **not retry permission**: a `stop` or read action means do not resend the same request. Repair the whole batch, not a fragment: every edit is re-validated against the one base snapshot. A request rejected **before commit** — parse, compile, overlap or candidate size — makes no CAS call and leaves the file and revision unchanged; keep the same base `rev` only when it is still valid and `next` is `revise`, since only a fresh read gives you new line numbers for a new snapshot. That guarantee ends at commit: a host CAS that finds the file already changed returns `AGT_EDIT_CONCURRENT_CHANGE`, an untracked external write returns `AGT_EDIT_EXTERNAL_CHANGE`, and a commit that could not be verified returns `committed_unverified` with `rev: null` — read again before anything else and never resend that request.
+
+The `substitute` match diagnostics report `expected`, `actual`, the first five match start lines in `matches` (with `matches_truncated: true` when there are more) and `next: "read_target"` when nothing matched. Narrowing the range does not raise `expect` for you: read again and pass the count you mean rather than raising `expect` until it fits. A stale or modified target reports `AGT_EDIT_TARGET_MODIFIED` instead, and never leaks `expected`/`actual`/`matches` from the superseded base.
+
+**Migration (breaking): `compose.parts` must not be empty.** `parts: []` used to **delete** the range; it is now rejected with `AGT_EDIT_INVALID_REQUEST`, `field: "parts"`, `next: "revise"` and a message that says to use `delete` for the same range, and the JSON schema carries `minItems: 1`. Send `{"op": "delete", "range": [a, b]}` instead. This ships as a breaking change in the next breaking release; nonempty `compose` parts are unchanged.
+
+### Unverified commits (F1.5)
+
+After one successful CAS the commit is verified once. A matching readback returns the normal `ok` result with a non-null `rev`; anything else returns one structured `committed_unverified` result carrying exactly these seven keys:
+
+```json
+{"status":"committed_unverified","rev":null,"applied":1,"warnings":["Commit succeeded but verification failed. Read again before editing."],"committed":true,"reason":"version_mismatch","next":"verify"}
+```
+
+`Tool::call` still reports it as an error output because `status != "ok"`. `applied` stays the request count, the `warnings` array keeps its existing text, `committed: true` records that the host already published the candidate bytes, and `rev` stays present with `null`. No speculative field is published: no non-null `rev`, `diff`, `diff_notice`, `changed`, `changes`, `unchanged` or line mapping. Verification adds no second CAS and no second write, and the tool never retries on its own.
+
+`reason` is the first matching cause in this priority order:
+
+| Priority | `reason` | Condition after the successful CAS |
+| ---: | --- | --- |
+| 1 | `canonical_path_changed` | the committed canonical path differs from the current head version immediately before the CAS (after any rebase), not the request's base revision |
+| 2 | `stamp_unchanged` | canonical path equal and the committed version equals that current head version (stamp not advanced), again not the request's base revision |
+| 3 | `readback_failed` | the verification readback cannot load an editable file (missing, forbidden, I/O, unsafe path) |
+| 4 | `version_mismatch` | readback loaded and its version differs from the committed one, even when the bytes equal the candidate |
+| 5 | `content_mismatch` | readback version equals the committed one and its bytes differ from the candidate |
+
+Causes 1-2 are decided from the CAS result before any verification readback, so they add zero post-commit verification lookups (the pre-commit load of the current head already happened); causes 3-5 make exactly one verification lookup.
+
+`next: "verify"` is advisory: read again before deciding anything, because `rev` is `null` and the unverified request is never resent. No rejection is a blanket retry: only `next: "revise"` invites resending, and then only the whole corrected batch with coordinates valid for the `rev` you name.
 
 See the [edit integration tests](tests/edit_fs.rs).
 
