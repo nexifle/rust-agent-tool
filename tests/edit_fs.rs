@@ -188,6 +188,12 @@ impl Fixture {
             .execute(&json!({"path":"a","rev":rev,"edits":edits})))
     }
 }
+fn enclosure(range: [usize; 2], opening: &str, closing: &str, indent: usize) -> Value {
+    json!({"op":"compose","range":range,"join":"lines","parts":[
+        {"text":opening},{"ref":range,"indent":indent},{"text":closing}
+    ]})
+}
+
 #[test]
 fn session_preserves_readable_windows() {
     let input = json!({"path":"a","limit":1});
@@ -232,8 +238,16 @@ fn oversized_diffs_keep_the_edit_result_bounded() {
             "edits":[{"op":"delete","range":[1,1]}]})));
         assert_eq!(result["status"], "ok");
         assert_eq!(f.data(), data.split_once('\n').map_or("", |(_, rest)| rest));
-        assert!(result.get("diff").is_none());
-        assert!(result["diff_notice"].is_string());
+        if data.contains('\n') {
+            assert_eq!(
+                result["diff"],
+                "--- a\n+++ a\n@@ -1,4 +1,3 @@\n-abcdefghij\n abcdefghij\n abcdefghij\n abcdefghij\n"
+            );
+            assert!(result.get("diff_notice").is_none());
+        } else {
+            assert!(result.get("diff").is_none());
+            assert!(result["diff_notice"].is_string());
+        }
         assert!(result.to_string().len() < 1024);
     }
 }
@@ -340,7 +354,7 @@ fn policy_refusal_reaches_model_without_mutating_file() {
         let result: Value = serde_json::from_str(output.content()).unwrap();
         assert_eq!(
             result,
-            json!({"status":"error","code":code,"message":expected})
+            json!({"status":"error","code":code,"message":expected,"next":"stop"})
         );
         assert_eq!(f.data(), "data");
         assert_eq!(f.rev(), rev);
@@ -461,40 +475,40 @@ fn stale_and_unverified_commits() {
     assert_eq!(f.data(), "")
 }
 #[test]
-fn composition_and_wrapping_preserve_source() {
+fn composition_and_enclosure_preserve_source() {
     let f = Fixture::new("a\nb\nc\n");
     let rev = f.rev();
-    let result=f.apply(&rev,json!([{"op":"wrap","range":[1,1],"before":"{","after":"}","indent":2},{"op":"compose","range":[2,2],"parts":[{"text":"literal\n"},{"ref":[1,1],"indent":1}]},{"op":"copy","source":[2,2],"after":3}]));
+    let result=f.apply(&rev,json!([enclosure([1,1], "{", "}", 2),{"op":"compose","range":[2,2],"parts":[{"text":"literal\n"},{"ref":[1,1],"indent":1}]},{"op":"copy","source":[2,2],"after":3}]));
     assert_eq!(result["changed"], 3, "{result}");
     assert_eq!(f.data(), "{\n  a\n}\nliteral\n a\nc\nb\n")
 }
 #[test]
-fn wrap_preserves_line_boundaries_and_blank_lines() {
-    for (source, last, expected) in [
+fn compose_enclosure_preserves_line_boundaries_and_blank_lines() {
+    for (source, last, opening, expected) in [
         (
             "\u{feff}雪\r\n\r\n \t\r\nβ",
             4,
+            "始",
             "\u{feff}始\r\n  雪\r\n\r\n \t\r\n  β\r\n終",
         ),
-        ("α\r\nnext", 1, "始\r\n  α\r\n終\r\nnext"),
-        ("x\n", 1, "始\n  x\n終\n"),
-        ("x", 1, "始\n  x\n終"),
+        ("α\r\nnext", 1, "始", "始\r\n  α\r\n終\r\nnext"),
+        ("x\n", 1, "始", "始\n  x\n終\n"),
+        ("x", 1, "始", "始\n  x\n終"),
+        ("\n雪", 2, "始\n", "始\n\n  雪\n終"),
+        ("\r\n雪\r\n", 2, "始\r\n", "始\r\n\r\n  雪\r\n終\r\n"),
     ] {
         let f = Fixture::new(source);
-        let r = f.apply(
-            &f.rev(),
-            json!([{"op":"wrap","range":[1,last],"before":"始\n","after":"終\r\n","indent":2}]),
-        );
+        let r = f.apply(&f.rev(), json!([enclosure([1, last], opening, "終", 2)]));
         assert_eq!(r["status"], "ok", "{r}");
         assert_eq!(f.data(), expected);
     }
 }
 
 #[test]
-fn wrap_mixed_requires_policy_and_keeps_final_terminator() {
+fn compose_enclosure_mixed_requires_policy_and_keeps_final_terminator() {
     let f = Fixture::new("x\ny\r\n");
     let rev = f.rev();
-    let edits = json!([{"op":"wrap","range":[1,2],"before":"{","after":"}"}]);
+    let edits = json!([enclosure([1, 2], "{", "}", 0)]);
     assert_eq!(
         f.apply(&rev, edits.clone())["code"],
         "AGT_EDIT_NEWLINE_POLICY"
@@ -507,18 +521,41 @@ fn wrap_mixed_requires_policy_and_keeps_final_terminator() {
 }
 
 #[test]
-fn malformed_wrap_aborts_batch() {
+fn legacy_wrap_and_invalid_compose_abort_batch() {
     let f = Fixture::new("a\nb");
     let rev = f.rev();
     let mut bad = vec![
-        json!({"op":"wrap","range":[2,2],"prefix":"{","suffix":"}"}),
-        json!({"op":"wrap","range":[2,2],"before":"{","after":"}","prefix":"{"}),
-        json!({"op":"wrap","range":[2,2],"before":"{","after":"}","indent":257}),
+        (json!({"op":"wrap"}), "op"),
+        (
+            json!({"op":"wrap","range":[2,2],"before":"{","after":"}"}),
+            "",
+        ),
+        (enclosure([2, 2], "{", "}", 257), "parts[1].indent"),
+        (
+            json!({"op":"compose","range":[2,2],"join":"lines"}),
+            "parts",
+        ),
+        (
+            json!({"op":"compose","range":[2,2],"parts":[{"text":1}]}),
+            "parts[0].text",
+        ),
+        (
+            json!({"op":"wrap","range":[2,2],"prefix":"{","suffix":"}"}),
+            "",
+        ),
+        (
+            json!({"op":"wrap","range":[2,2],"before":"{","after":"}","prefix":"{"}),
+            "",
+        ),
+        (
+            json!({"op":"wrap","range":[2,2],"before":"{","after":"}","indent":257}),
+            "",
+        ),
+        (json!({"op":"wrap","range":[2,2],"after":"}"}), "op"),
+        (json!({"op":"wrap","range":[2,2],"before":"{"}), ""),
     ];
     for field in ["before", "after"] {
         let mut op = json!({"op":"wrap","range":[2,2],"before":"{","after":"}"});
-        op.as_object_mut().unwrap().remove(field);
-        bad.push(op.clone());
         for value in [
             "",
             "\n",
@@ -531,21 +568,24 @@ fn malformed_wrap_aborts_batch() {
             "a\0b",
         ] {
             op[field] = json!(value);
-            bad.push(op.clone());
+            bad.push((op.clone(), ""));
         }
         op[field] = json!(1);
-        bad.push(op);
+        bad.push((op, ""));
     }
-    for op in bad {
+    for (op, field) in bad {
         let r = f.apply(&rev, json!([{"op":"delete","range":[1,1]},op]));
         assert_eq!(r["code"], "AGT_EDIT_INVALID_REQUEST", "{op}: {r}");
+        assert_eq!(r["edit_index"], 1, "{op}: {r}");
+        assert_eq!(r["field"], field, "{op}: {r}");
+        assert_eq!(f.host.state.lock().unwrap().generation, 0);
         assert_eq!(f.data(), "a\nb");
         assert_eq!(f.rev(), rev);
     }
 }
 
 #[test]
-fn wrap_counts_generated_separators_and_final_terminator() {
+fn compose_enclosure_counts_generated_separators_and_final_terminator() {
     for source in ["a", "a\n"] {
         let expected = format!("{{\na\n}}{}", &source[1..]);
         for max_file_bytes in [expected.len() - 1, expected.len()] {
@@ -556,10 +596,7 @@ fn wrap_counts_generated_separators_and_final_terminator() {
                     ..Default::default()
                 },
             );
-            let r = f.apply(
-                &f.rev(),
-                json!([{"op":"wrap","range":[1,1],"before":"{","after":"}"}]),
-            );
+            let r = f.apply(&f.rev(), json!([enclosure([1, 1], "{", "}", 0)]));
             if max_file_bytes == expected.len() {
                 assert_eq!(r["status"], "ok", "{r}");
                 assert_eq!(f.data(), expected);
@@ -583,11 +620,28 @@ fn tool_spec_examples_execute_as_written() {
         .filter(|line| line.starts_with('{'))
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    for (op, expected) in [
-        ("wrap", "head\ntry {\n  a\n  b\n  c\n  d\n}\ntail\n"),
-        ("compose", "head\nc\nd\na\nb\ntail\n"),
+    let branches = f.edit.spec().input_schema()["properties"]["edits"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(branches.len(), 8);
+    assert!(
+        !branches
+            .iter()
+            .any(|branch| branch.to_string().contains("\"wrap\""))
+    );
+    for (part_count, expected) in [
+        (3, "head\n{\n  a\n  b\n  c\n  d\n}\ntail\n"),
+        (2, "head\nc\nd\na\nb\ntail\n"),
     ] {
-        let example = examples.iter().find(|e| e["op"] == op).unwrap();
+        let example = examples
+            .iter()
+            .find(|e| {
+                e["op"] == "compose"
+                    && e["parts"]
+                        .as_array()
+                        .is_some_and(|parts| parts.len() == part_count)
+            })
+            .unwrap();
         let file = Fixture::new(source);
         let result = file.apply(&file.rev(), json!([example]));
         assert_eq!(result["status"], "ok", "{result}");
@@ -656,10 +710,7 @@ fn limit_and_fifo() {
     assert_eq!(f.apply(&rev, ops.clone())["status"], "ok");
     assert_eq!(f.apply(&rev, ops)["code"], "AGT_EDIT_STALE_REVISION");
     assert_eq!(
-        f.apply(
-            &f.rev(),
-            json!([{"op":"wrap","range":[1,1],"before":"{","after":"}","indent":256}])
-        )["code"],
+        f.apply(&f.rev(), json!([enclosure([1, 1], "{", "}", 256)]))["code"],
         "AGT_EDIT_LIMIT_EXCEEDED"
     );
     assert_eq!(f.data(), "a")

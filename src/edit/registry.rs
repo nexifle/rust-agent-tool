@@ -1,10 +1,12 @@
+use super::{EditCode, Failure};
 use super::{
     EditConfig, FileVersion, Result,
     compile::{Splice, apply},
-    error, limit,
+    error, limit_exceeded,
 };
 use crate::{FileBody, ToolError};
 use async_lock::{Mutex, MutexGuard};
+#[cfg(test)]
 use serde_json::json;
 use std::{collections::VecDeque, sync::Arc};
 
@@ -156,16 +158,20 @@ impl Registry {
         while child.rev != base.rev {
             let Some(parent) = &child.parent else {
                 return Err(with_rev(
-                    "EXTERNAL_CHANGE",
+                    EditCode::ExternalChange,
                     "Untracked file change or unavailable journal",
                     current,
                 ));
             };
             let parent = self.get(parent).ok_or_else(|| {
-                with_rev("STALE_REVISION", "Journal history was evicted", current)
+                with_rev(
+                    EditCode::StaleRevision,
+                    "Journal history was evicted",
+                    current,
+                )
             })?;
             if apply(&parent.data, &child.journal, self.config.max_file_bytes)? != child.data {
-                return Err(error("INTERNAL_ERROR", "Journal integrity failure"));
+                return Err(error(EditCode::InternalError, "Journal integrity failure"));
             }
             batches.push(&child.journal);
             child = parent;
@@ -182,9 +188,9 @@ impl Registry {
         let version = body
             .version()
             .filter(|v| !v.canonical_path.is_empty() && !v.stamp.is_empty())
-            .ok_or_else(|| error("UNSAFE_PATH", "A trusted file version is required"))?;
+            .ok_or_else(|| error(EditCode::UnsafePath, "A trusted file version is required"))?;
         if len > self.config.max_file_bytes as u64 {
-            return Err(limit());
+            return Err(limit_exceeded("file", self.config.max_file_bytes, len));
         }
         bytes.reserve_exact(len as usize - bytes.len());
         while bytes.len() < len as usize {
@@ -192,9 +198,9 @@ impl Registry {
             let part = body
                 .read_at(bytes.len() as u64, want)
                 .await
-                .map_err(|_| error("IO_ERROR", "File read failed"))?;
+                .map_err(|_| error(EditCode::IoError, "File read failed"))?;
             if part.len() != want {
-                return Err(error("IO_ERROR", "Incomplete file read"));
+                return Err(error(EditCode::IoError, "Incomplete file read"));
             }
             bytes.extend(part);
         }
@@ -203,7 +209,7 @@ impl Registry {
             .filter(|s| valid(s))
             .ok_or_else(|| {
                 error(
-                    "UNSUPPORTED_ENCODING",
+                    EditCode::UnsupportedEncoding,
                     "Expected UTF-8 without bare CR or NUL",
                 )
             })?;
@@ -236,7 +242,9 @@ fn eviction_drops_unreachable_journal_with_parent() {
     let input = json!({"path":"a", "rev":base.rev,
         "edits":[{"op":"replace", "range":[1,1], "text":"abcd"}]});
     let request = super::input::parse(&input, &config).unwrap();
-    let journal = super::compile::batch(&base, &base, &[], &request, &config).unwrap();
+    let journal = super::compile::batch(&base, &base, &[], &request, &config)
+        .unwrap()
+        .splices;
     let head = registry.store(
         FileVersion::new("a", "2"),
         "abcd".into(),
@@ -249,8 +257,8 @@ fn eviction_drops_unreachable_journal_with_parent() {
     assert_eq!(registry.get(&head.rev).unwrap().data, "abcd");
 }
 
-pub(super) fn with_rev(code: &str, msg: &str, current: &Snapshot) -> serde_json::Value {
+pub(super) fn with_rev(code: EditCode, msg: &str, current: &Snapshot) -> Failure {
     let mut err = error(code, msg);
-    err["rev"] = json!(current.rev);
+    err.diagnostic.rev = Some(current.rev.clone());
     err
 }
