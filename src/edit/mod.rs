@@ -2,7 +2,9 @@
 //! [crate::ReadTool] and an [EditTool] for a single workspace and principal.
 mod compile;
 mod config;
+mod diff;
 mod input;
+mod preview;
 mod registry;
 mod sink;
 mod tool;
@@ -16,7 +18,7 @@ type Result<T> = std::result::Result<T, Value>;
 /// Next action suggested for a code whose cause does not refine it.
 fn default_next(code: &str) -> &'static str {
     match code {
-        "TARGET_MODIFIED" => "read_target",
+        "TARGET_MODIFIED" | "GUARD_MISMATCH" => "read_target",
         "STALE_REVISION" | "EXTERNAL_CHANGE" | "CONCURRENT_CHANGE" => "read_file",
         "INVALID_REQUEST"
         | "INVALID_RANGE"
@@ -34,6 +36,7 @@ fn error(code: &str, message: &str) -> Value {
         code,
         "STALE_REVISION"
             | "TARGET_MODIFIED"
+            | "GUARD_MISMATCH"
             | "EXTERNAL_CHANGE"
             | "OVERLAP"
             | "CONCURRENT_CHANGE"
@@ -71,6 +74,19 @@ fn limit_batch(limit: usize, field: &str) -> Value {
     e["reason"] = json!("batch");
     e["limit_bytes"] = json!(limit);
     e["field"] = json!(field);
+    e["next"] = json!("revise");
+    e
+}
+
+/// `LIMIT_EXCEEDED` on the separate raw-span scan budget for `guard.contains`.
+fn guard_scan_limit(limit: usize) -> Value {
+    let mut e = error(
+        "LIMIT_EXCEEDED",
+        "Guard contains scan exceeds the byte budget",
+    );
+    e["reason"] = json!("batch");
+    e["limit_bytes"] = json!(limit);
+    e["field"] = json!("guard.contains");
     e["next"] = json!("revise");
     e
 }

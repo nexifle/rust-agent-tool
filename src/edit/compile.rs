@@ -1,6 +1,6 @@
 use super::{
-    EditConfig, Result, at, error,
-    input::{Lines, Newline, Op, Part, Request},
+    EditConfig, Result, at, error, guard_scan_limit,
+    input::{Edit, Guard, Join, Lines, Newline, Op, Part, Request},
     invalid, limit_batch, limit_exceeded, part_path,
     registry::{Snapshot, with_rev},
 };
@@ -9,8 +9,41 @@ use std::ops::Range;
 type Span = Range<usize>;
 #[derive(Clone)]
 pub(super) struct Splice {
-    span: Span,
+    pub span: Span,
     pub text: String,
+}
+
+/// Project every physical event into candidate bytes, in ascending order.
+/// A move contributes both events even though only the insertion is reported.
+pub(super) fn placements(events: &[Splice]) -> impl Iterator<Item = (&Splice, Span)> {
+    let (mut old, mut new) = (0, 0);
+    events.iter().rev().map(move |s| {
+        let start = new + (s.span.start - old);
+        old = s.span.end;
+        new = start + s.text.len();
+        (s, start..new)
+    })
+}
+
+/// A single logical operation. A move reserves a second footprint even when
+/// stationary; only an active move executes its deletion and insertion.
+struct Plan {
+    result: Splice,
+    source: Option<Span>,
+    stationary: bool,
+    closing_bytes: usize,
+}
+impl Plan {
+    fn footprints(&self) -> impl Iterator<Item = (&Span, &'static str)> {
+        let span = &self.result.span;
+        self.source
+            .iter()
+            .map(|s| (s, "source"))
+            .chain(std::iter::once((
+                span,
+                if span.is_empty() { "after" } else { "range" },
+            )))
+    }
 }
 
 fn overlap(a: &Span, b: &Span) -> bool {
@@ -86,6 +119,18 @@ fn wrapper_line<'a>(raw: &'a str, field: &str) -> Result<&'a str> {
     Ok(line)
 }
 
+fn without_terminator(raw: &str) -> &str {
+    raw.strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw)
+}
+
+fn guard_mismatch(field: &'static str) -> Value {
+    at(
+        error("GUARD_MISMATCH", "Guard does not match the base snapshot"),
+        field,
+    )
+}
 struct Compiler<'a> {
     base: &'a Snapshot,
     current: &'a Snapshot,
@@ -314,10 +359,129 @@ impl<'a> Compiler<'a> {
         }
         (actual, lines)
     }
-    fn compile(&self, op: &Op) -> Result<Splice> {
+    fn line_text(&self, row: i64) -> &str {
+        // The edit's bounds have already established that this row exists.
+        let row = row as usize;
+        let start = self.offsets[row - 1] as usize;
+        let end = self.offsets[row] as usize;
+        without_terminator(&self.base.data[start..end])
+    }
+
+    fn separator(&self, out: &mut String, eol: &str) -> Result<()> {
+        let max = self.config.max_file_bytes;
+        if eol.len() > max - out.len() {
+            return Err(at(
+                limit_exceeded(
+                    "literal",
+                    max,
+                    out.len() as u64 + eol.len() as u64,
+                    "revise",
+                ),
+                "join",
+            ));
+        }
+        out.push_str(eol);
+        Ok(())
+    }
+
+    fn between(&self, out: &mut String, join: Join, right: &str, range: Lines) -> Result<()> {
+        if join == Join::Lines
+            && !out.is_empty()
+            && !out.ends_with('\n')
+            && !right.is_empty()
+            && !right.starts_with('\n')
+            && !right.starts_with("\r\n")
+        {
+            self.separator(out, self.newline("join", Some(range))?)?;
+        }
+        Ok(())
+    }
+
+    fn move_block(&self, source @ [a, b]: Lines, after: i64, remaining: usize) -> Result<Plan> {
+        let block = self.span(source, "source")?;
+        let point = self.after_span(after)?;
+        if (a..b).contains(&after) {
+            return Err(self.invalid_range(
+                "Move destination inside source",
+                "after",
+                None,
+                Some(after),
+            ));
+        }
+        let mut delete = self.map(block, "source", Some(source))?;
+        let dest = self.map(point, "after", None)?;
+        if after == a - 1 || after == b {
+            return Ok(Plan {
+                result: Splice {
+                    span: dest,
+                    text: String::new(),
+                },
+                source: Some(delete),
+                stationary: true,
+                closing_bytes: 0,
+            });
+        }
+        let data = &self.current.data;
+        let moved = &data[delete.clone()];
+        let invalid_last = || {
+            self.invalid_range(
+                "Move would leave an empty unterminated last row",
+                "source",
+                Some(source),
+                None,
+            )
+        };
+        let (prefix, payload, suffix) = if !data.ends_with('\n') && delete.end == data.len() {
+            // Moving away from open EOF consumes the actual predecessor EOL.
+            // Validate that extra read before extending the write footprint.
+            let prev = [a - 1, a - 1];
+            let bounds = self.span(prev, "source")?;
+            let mapped = self.map(bounds, "source", Some(source))?;
+            if mapped.end != delete.start {
+                let mut e = with_rev("TARGET_MODIFIED", "Move predecessor changed", self.current);
+                e["field"] = json!("source");
+                e["range"] = json!(source);
+                return Err(e);
+            }
+            let row = &data[mapped];
+            let body = without_terminator(row);
+            if body.is_empty() {
+                return Err(invalid_last());
+            }
+            delete.start -= row.len() - body.len();
+            ("", moved, self.newline("source", Some(source))?)
+        } else if !data.ends_with('\n') && dest.start == data.len() {
+            let payload = without_terminator(moved);
+            if payload.is_empty() || payload.ends_with('\n') {
+                return Err(invalid_last());
+            }
+            (self.newline("after", Some(source))?, payload, "")
+        } else {
+            ("", moved, "")
+        };
+        let size = payload
+            .len()
+            .checked_add(prefix.len() + suffix.len())
+            .filter(|&n| n <= remaining)
+            .ok_or_else(|| limit_batch(self.config.max_file_bytes, "source"))?;
+        let mut text = String::with_capacity(size);
+        text.push_str(prefix);
+        text.push_str(payload);
+        text.push_str(suffix);
+        Ok(Plan {
+            result: Splice { span: dest, text },
+            source: Some(delete),
+            stationary: false,
+            closing_bytes: prefix.len(),
+        })
+    }
+
+    fn compile(&self, edit: &Edit, scan_remaining: &mut usize, remaining: usize) -> Result<Plan> {
+        let op = &edit.op;
         let max = self.config.max_file_bytes;
         // 1. range / `after` resolution against the base offsets.
         let (span, target, target_pair) = match *op {
+            Op::Move { source, after } => return self.move_block(source, after, remaining),
             Op::Insert { after, .. } | Op::Copy { after, .. } => {
                 (self.after_span(after)?, "after", None)
             }
@@ -328,23 +492,89 @@ impl<'a> Compiler<'a> {
             | Op::Compose { range, .. } => (self.span(range, "range")?, "range", Some(range)),
         };
         let old = &self.base.data[span.clone()];
-        // Each branch maps its target at its own chain position and returns the
-        // mapped span beside the compiled text, so the mapping runs once.
+        // Only guarded edits move dependency mapping before replacement work.
+        // Keep borrowed sources so neither mapping nor copying is repeated.
+        let mut guarded_copy = None;
+        let mut guarded_refs = Vec::new();
+        let guarded_target = if let Some(guard) = edit.guard() {
+            match op {
+                Op::Copy { source, .. } => {
+                    guarded_copy = Some(self.source(*source, "source")?);
+                }
+                Op::Compose { parts, .. } => {
+                    for (k, part) in parts.iter().enumerate() {
+                        if let Part::Reference { r#ref, .. } = part {
+                            guarded_refs.push(self.source(*r#ref, &part_path(k, "ref"))?);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mapped = self.map(span.clone(), target, target_pair)?;
+            match *guard {
+                Guard::Range {
+                    first,
+                    last,
+                    contains,
+                } => {
+                    let [a, b] = target_pair.expect("range guard has a ranged target");
+                    if first.is_some_and(|expected| self.line_text(a) != expected) {
+                        return Err(guard_mismatch("guard.first"));
+                    }
+                    if last.is_some_and(|expected| self.line_text(b) != expected) {
+                        return Err(guard_mismatch("guard.last"));
+                    }
+                    if let Some(needle) = contains {
+                        *scan_remaining = scan_remaining
+                            .checked_sub(old.len())
+                            .ok_or_else(|| guard_scan_limit(max))?;
+                        if !old.contains(needle) {
+                            return Err(guard_mismatch("guard.contains"));
+                        }
+                    }
+                }
+                Guard::Prev { prev } => {
+                    let after = match *op {
+                        Op::Insert { after, .. } | Op::Copy { after, .. } => after,
+                        _ => unreachable!("prev guard has a point target"),
+                    };
+                    let row = self.source([after, after], "guard.prev")?;
+                    if without_terminator(row) != prev {
+                        return Err(guard_mismatch("guard.prev"));
+                    }
+                }
+            }
+            Some(mapped)
+        } else {
+            None
+        };
+        let guarded = guarded_target.is_some();
+        let mut guarded_refs = guarded_refs.into_iter();
+        // The unguarded branches call this at their exact original positions.
+        let map_target = || match guarded_target {
+            Some(mapped) => Ok(mapped),
+            None => self.map(span.clone(), target, target_pair),
+        };
         let (mapped, mut text) = match *op {
-            Op::Delete { .. } => (self.map(span.clone(), target, target_pair)?, String::new()),
+            Op::Move { .. } => unreachable!("move has its own two-footprint plan"),
+            Op::Delete { .. } => (map_target()?, String::new()),
             Op::Replace { range, text, .. } => {
                 let text = self.literal(text, "text", Some(range))?;
-                (self.map(span.clone(), target, target_pair)?, text)
+                (map_target()?, text)
             }
             Op::Insert { text, .. } => {
                 let text = self.literal(text, "text", None)?;
                 // Freshness before the synthesized separator policy.
-                (self.map(span.clone(), target, target_pair)?, text)
+                (map_target()?, text)
             }
             Op::Copy { source, .. } => {
-                let text = self.source(source, "source")?.to_owned();
+                let text = match guarded_copy {
+                    Some(source) => source,
+                    None => self.source(source, "source")?,
+                }
+                .to_owned();
                 // Freshness before the synthesized separator policy.
-                (self.map(span.clone(), target, target_pair)?, text)
+                (map_target()?, text)
             }
             Op::Substitute {
                 range,
@@ -357,7 +587,7 @@ impl<'a> Compiler<'a> {
                 let to = self.literal(to, "to", Some(range))?;
                 // Freshness before the match count: a stale or modified target
                 // never leaks expected/actual/matches from the superseded base.
-                let mapped = self.map(span.clone(), target, target_pair)?;
+                let mapped = map_target()?;
                 let (actual, lines) = self.match_scan(old, range[0] as usize, &from);
                 if actual != expect {
                     return Err(match_error(lines, actual, expect));
@@ -397,7 +627,7 @@ impl<'a> Compiler<'a> {
                     ));
                 }
                 // Freshness before the indentation measurement of this target.
-                let mapped = self.map(span.clone(), target, target_pair)?;
+                let mapped = map_target()?;
                 let mut out = String::with_capacity((before.len() + eol.len()).min(max));
                 out.push_str(before);
                 out.push_str(eol);
@@ -414,12 +644,17 @@ impl<'a> Compiler<'a> {
                 out.push_str(after);
                 (mapped, out)
             }
-            Op::Compose { range, ref parts } => {
+            Op::Compose {
+                range,
+                ref parts,
+                join,
+            } => {
                 let mut out = String::new();
                 for (k, part) in parts.iter().enumerate() {
                     match *part {
                         Part::Literal { text } => {
                             let text = self.literal(text, &part_path(k, "text"), Some(range))?;
+                            self.between(&mut out, join, &text, range)?;
                             // Measure the part before appending it: the running
                             // total never passes max, not even transiently.
                             if text.len() > max.saturating_sub(out.len()) {
@@ -436,7 +671,13 @@ impl<'a> Compiler<'a> {
                             out.push_str(&text)
                         }
                         Part::Reference { r#ref, indent } => {
-                            let source = self.source(r#ref, &part_path(k, "ref"))?;
+                            let source = if guarded {
+                                guarded_refs.next().expect("guarded reference was mapped")
+                            } else {
+                                self.source(r#ref, &part_path(k, "ref"))?
+                            };
+                            // Indentation never changes a leading EOL-only row.
+                            self.between(&mut out, join, source, range)?;
                             self.indent(
                                 &mut out,
                                 source,
@@ -448,10 +689,16 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 debug_assert!(out.len() <= max);
-                // The edit-level target map stays after the part loop: part
-                // indices order the parts, and this target is not a referenced
-                // block whose own mapping must precede its indentation.
-                (self.map(span.clone(), target, target_pair)?, out)
+                // Unguarded only: the target maps after the part loop.
+                let mapped = map_target()?;
+                if join == Join::Lines
+                    && !out.is_empty()
+                    && !out.ends_with('\n')
+                    && old.ends_with('\n')
+                {
+                    self.separator(&mut out, if old.ends_with("\r\n") { "\r\n" } else { "\n" })?;
+                }
+                (mapped, out)
             }
         };
         if !text.is_empty() {
@@ -477,7 +724,12 @@ impl<'a> Compiler<'a> {
                 text.push_str(if old.ends_with("\r\n") { "\r\n" } else { "\n" })
             }
         }
-        Ok(Splice { span: mapped, text })
+        Ok(Plan {
+            result: Splice { span: mapped, text },
+            source: None,
+            stationary: false,
+            closing_bytes: 0,
+        })
     }
 }
 /// Match-count diagnostics: the exact total and the first five base start
@@ -510,7 +762,7 @@ fn overlap_kind(a: &Span, b: &Span) -> &'static str {
 fn batch_field(op: &Op) -> String {
     match *op {
         Op::Replace { .. } | Op::Insert { .. } => "text".to_owned(),
-        Op::Copy { .. } => "source".to_owned(),
+        Op::Copy { .. } | Op::Move { .. } => "source".to_owned(),
         Op::Substitute { .. } => "to".to_owned(),
         Op::Wrap { .. } => "after".to_owned(),
         Op::Compose { ref parts, .. } => match parts.last() {
@@ -521,9 +773,7 @@ fn batch_field(op: &Op) -> String {
         Op::Delete { .. } => "range".to_owned(),
     }
 }
-/// Old side of an operation in base snapshot coordinates. `After` is exactly
-/// the insertion kind (insert/copy), the only kind that may consume an EOF
-/// separator closing a previous unterminated row.
+/// Old side of an operation in base coordinates. Moves report their source.
 #[derive(Clone, Copy)]
 pub(super) enum OldSide {
     Range { a: u64, b: u64 },
@@ -535,7 +785,8 @@ pub(super) enum OldSide {
 pub(super) struct Changed {
     pub index: usize,
     pub old: OldSide,
-    pub span: Span,
+    closing_bytes: usize,
+    is_move: bool,
     pub result_len: usize,
     pub lfs: usize,
     pub ends_lf: bool,
@@ -545,6 +796,9 @@ pub(super) struct Changed {
 /// identical operations (at most `UNCHANGED_LIMIT`) with their total count.
 pub(super) struct Batch {
     pub splices: Vec<Splice>,
+    // One changed-record index per physical splice. Both halves of a move
+    // resolve to the same original input index, independently of sort order.
+    report: Vec<usize>,
     pub changed: Vec<Changed>,
     pub unchanged: Vec<usize>,
     pub unchanged_total: usize,
@@ -556,6 +810,7 @@ fn old_side(op: &Op) -> OldSide {
     match *op {
         Op::Insert { after, .. } | Op::Copy { after, .. } => OldSide::After { n: after as u64 },
         Op::Replace { range, .. }
+        | Op::Move { source: range, .. }
         | Op::Delete { range }
         | Op::Substitute { range, .. }
         | Op::Wrap { range, .. }
@@ -573,35 +828,37 @@ pub(super) fn batch(
     config: &EditConfig,
 ) -> Result<Batch> {
     let compiler = Compiler::new(base, current, events, request.newline, config);
-    let mut splices: Vec<Splice> = Vec::new();
+    let mut plans = Vec::with_capacity(request.edits.len());
     let mut remaining = config.max_file_bytes;
-    for (i, op) in request.edits.iter().enumerate() {
+    let mut scan_remaining = config.max_file_bytes;
+    for (i, edit) in request.edits.iter().enumerate() {
         let plan = compiler
-            .compile(op)
+            .compile(edit, &mut scan_remaining, remaining)
             .and_then(|s| {
                 remaining = remaining
-                    .checked_sub(s.text.len())
-                    .ok_or_else(|| limit_batch(config.max_file_bytes, &batch_field(op)))?;
+                    .checked_sub(s.result.text.len())
+                    .ok_or_else(|| limit_batch(config.max_file_bytes, &batch_field(&edit.op)))?;
                 Ok(s)
             })
             .map_err(|mut e| {
                 e["edit_index"] = json!(i);
                 e
             })?;
-        splices.push(plan)
+        plans.push(plan)
     }
-    for (i, a) in splices.iter().enumerate() {
-        for (j, b) in splices.iter().enumerate().skip(i + 1) {
-            if overlap(&a.span, &b.span) {
+    for (i, a) in plans.iter().enumerate() {
+        for (j, b) in plans.iter().enumerate().skip(i + 1) {
+            for (left, field) in a.footprints() {
+                let Some((right, _)) = b.footprints().find(|(right, _)| overlap(left, right))
+                else {
+                    continue;
+                };
                 let mut e = error(
                     "OVERLAP",
                     "Overlapping edits or ambiguous insertion boundary",
                 );
-                e["reason"] = json!(overlap_kind(&a.span, &b.span));
-                e["field"] = json!(match request.edits[i] {
-                    Op::Insert { .. } | Op::Copy { .. } => "after",
-                    _ => "range",
-                });
+                e["reason"] = json!(overlap_kind(left, right));
+                e["field"] = json!(field);
                 e["edit_index"] = json!(i);
                 e["other_index"] = json!(j);
                 e["lines"] = json!(super::body_lines(base.body()));
@@ -615,28 +872,48 @@ pub(super) fn batch(
     let mut changed = Vec::new();
     let mut unchanged = Vec::new();
     let mut unchanged_total = 0usize;
-    let mut execute: Vec<Splice> = Vec::with_capacity(splices.len());
-    for (i, plan) in splices.into_iter().enumerate() {
-        if current.data[plan.span.clone()] == plan.text {
+    let mut execute = Vec::with_capacity(plans.len());
+    for (i, plan) in plans.into_iter().enumerate() {
+        let Plan {
+            result,
+            source,
+            stationary,
+            closing_bytes,
+        } = plan;
+        if stationary || (source.is_none() && current.data[result.span.clone()] == result.text) {
             unchanged_total += 1;
             if unchanged.len() < UNCHANGED_LIMIT {
                 unchanged.push(i);
             }
         } else {
+            let report = changed.len();
+            let payload = &result.text[closing_bytes..];
             changed.push(Changed {
                 index: i,
-                old: old_side(&request.edits[i]),
-                span: plan.span.clone(),
-                result_len: plan.text.len(),
-                lfs: plan.text.bytes().filter(|&b| b == b'\n').count(),
-                ends_lf: plan.text.ends_with('\n'),
+                old: old_side(&request.edits[i].op),
+                closing_bytes,
+                is_move: source.is_some(),
+                result_len: payload.len(),
+                lfs: payload.bytes().filter(|&b| b == b'\n').count(),
+                ends_lf: payload.ends_with('\n'),
             });
-            execute.push(plan);
+            if let Some(span) = source {
+                execute.push((
+                    Splice {
+                        span,
+                        text: String::new(),
+                    },
+                    report,
+                ));
+            }
+            execute.push((result, report));
         }
     }
-    execute.sort_unstable_by_key(|p| std::cmp::Reverse(p.span.start));
+    execute.sort_unstable_by_key(|(p, _)| std::cmp::Reverse(p.span.start));
+    let (splices, report) = execute.into_iter().unzip();
     Ok(Batch {
-        splices: execute,
+        splices,
+        report,
         changed,
         unchanged,
         unchanged_total,
@@ -772,31 +1049,31 @@ fn side_at(
 /// the model's `present` prefix count (law `runState_present_prefix`).
 pub(super) fn metadata(
     new: &str,
-    changed: &[Changed],
+    batch: &Batch,
     rebased: bool,
     noop: bool,
-    unchanged: &[usize],
-    unchanged_total: usize,
 ) -> serde_json::Map<String, Value> {
+    let changed = &batch.changed;
+    let unchanged = &batch.unchanged;
+    let unchanged_total = batch.unchanged_total;
     let mut entries: Vec<Value> = Vec::with_capacity(changed.len().min(CHANGES_LIMIT));
     let mut total = 0usize;
     if !noop {
         let bytes = new.as_bytes();
         let body_start = if new.starts_with('\u{feff}') { 3 } else { 0 };
-        let mut order: Vec<usize> = (0..changed.len()).collect();
-        order.sort_unstable_by_key(|&i| changed[i].span.start);
         let mut sides = vec![NewSide::Read; changed.len()];
-        let mut out_pos = 0usize;
-        let mut prev_end = 0usize;
         let mut scanned = body_start;
         let mut present = 0usize;
-        for &i in &order {
+        for ((_, span), &i) in placements(&batch.splices).zip(batch.report.iter().rev()) {
             let c = &changed[i];
-            out_pos += c.span.start - prev_end;
-            let s = out_pos;
-            let e = s + c.result_len;
-            out_pos = e;
-            prev_end = c.span.end;
+            if c.is_move && span.is_empty() {
+                // The deletion advances physical coordinates, but only the
+                // insertion (always nonempty) defines the logical result.
+                continue;
+            }
+            // A move's leading EOF separator closes the preceding result row.
+            let s = span.start + c.closing_bytes;
+            let e = span.end;
             if s < body_start || e > new.len() {
                 continue;
             }
@@ -809,7 +1086,7 @@ pub(super) fn metadata(
         }
         for (i, c) in changed.iter().enumerate() {
             let side = sides[i];
-            if rebased || matches!(side, NewSide::Read) || !stationary(c.old, &side) {
+            if c.is_move || rebased || matches!(side, NewSide::Read) || !stationary(c.old, &side) {
                 total += 1;
                 if entries.len() < CHANGES_LIMIT {
                     entries.push(entry_value(c.index, c.old, &side));

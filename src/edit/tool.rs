@@ -1,5 +1,7 @@
 use super::{
-    ApplyError, EditRefusal, EditSession, EditSink, Result, compile, error, input,
+    ApplyError, EditRefusal, EditSession, EditSink, Result, compile, diff, error,
+    input::{self, Feedback},
+    preview,
     registry::{self, Registry},
 };
 use crate::{
@@ -19,15 +21,19 @@ impl<H: ReadSource + EditSink> EditTool<H> {
     pub fn new(host: H, session: EditSession) -> std::result::Result<Self, ToolError> {
         let spec = ToolSpec::new(
             "edit",
-            r#"Edit an existing UTF-8 file atomically. Read first. Use its Revision as rev and original 1-based inclusive line numbers throughout the batch. Every operation uses that one base snapshot. Each `rev` identifies a snapshot; its line numbers refer to that snapshot. After an edit, do not reuse the old line numbers with the new `rev`. Keep using the original `rev` for targets the other edits did not change (default rebase maps those coordinates), or read again to get fresh line numbers.
+            r#"Edit an existing UTF-8 file. One call applies all `edits` as one atomic batch. If the user requests separate changes, make separate calls in sequence. Follow `next` to recover from errors or conflicts. Move on to the next change only after `status:"ok"` or a fresh read confirms the change after `committed_unverified`.
+Read first. Use its Revision as `rev`. All operations in a batch use that snapshot's original 1-based inclusive line numbers. Never pair old line numbers with a new `rev`. For unchanged targets, keep the original `rev` and coordinates (default rebase), or read again for fresh line numbers.
 Generate only new text. Reference existing lines:
 - To enclose a block, use ONE wrap with the full opening and closing lines. It handles line breaks and adds indent spaces to nonblank lines. Example:
 {"op":"wrap","range":[2,5],"before":"try {","after":"}","indent":2}
-- To reorder or combine blocks, use ONE compose. Check both ends of each ref. Parts concatenate exactly. Refs retain line endings. Include needed newlines in text parts. Example:
+- To combine blocks, use ONE compose. Check both ends of each ref. Refs retain line endings. Parts concatenate exactly by default; include needed newlines in text parts. With `join:"lines"`, insert missing separators between nonempty parts and restore a missing final terminator from the target. Example:
 {"op":"compose","range":[2,5],"parts":[{"ref":[4,5]},{"ref":[2,3]}]}
-- Use copy to duplicate lines, substitute for exactly expect literal matches, replace for new content (preserves a final terminator).
+- Use copy to duplicate lines or move to relocate them: {"op":"move","source":[2,5],"after":8}. For move, after inside the source is invalid; just before it or at its end is a validated no-op. Both source and destination must be disjoint from other targets.
+- Use substitute for exactly `expect` literal matches (default 1), replace for new content (preserves a final terminator).
+- Optional `guard`: all supplied conditions must match, with exact case and whitespace. For replace/delete/wrap/compose, `first` and `last` match full boundary lines without line endings, and `contains` matches a nonempty literal within the target. For insert/copy, `prev` matches the full destination line numbered `after` (without its line ending); `after` must be greater than 0. No guard on substitute or move. Each guard value is limited to 4096 UTF-8 bytes. Guards do not guarantee uniqueness.
 Keep target ranges disjoint. To insert or copy before line N use after N-1 (0 at start). Each insertion point must be unique and outside every other target, including both boundaries. For target [2,5], after 1 through 5 conflict. Merge touching insertions into the target with wrap or compose.
-For mixed line endings specify newline when wrapping. Nonconflicting changes rebase by default. On conflict reread and revise the batch. A result may include a bounded `changes` list: `read_required:true` means new coordinates cannot be stated safely, and `changes_truncated:true` or `unchanged_truncated:true` mean entries were omitted. Never infer coordinates that were not reported; read again for exact lines. Keep include_diff off unless needed.
+For mixed line endings specify newline when generating separators. Nonconflicting changes rebase by default. On conflict reread and revise the batch. A result may include a bounded `changes` list: `read_required:true` means new coordinates cannot be stated safely, and `changes_truncated:true` or `unchanged_truncated:true` mean entries were omitted. Never infer coordinates that were not reported; read again for exact lines.
+If the user wants a patch or diff, set `feedback:"diff"` on the call that changes the file. On success this returns a bounded unified patch or `diff_notice`. Neither `summary` (default) nor `minimal` (no position metadata) returns a patch. `preview` gives limited verified excerpts if allowed. Never combine `feedback` with the legacy `include_diff` alias.
 For conflict/error results, follow `next`. `revise`: correct the whole batch using coordinates for the rev you name; `read_target`/`read_file`: reread before deciding; `stop`: do not retry. `field` is optional, relative to `edits[edit_index]` or the request root ("" means the object). For `substitute`, narrow the range; never raise `expect` just to fit. `committed_unverified` means the write succeeded: `next: verify` requires a fresh read before deciding; never blindly resend."#,
             input::schema(&session.config),
         )?;
@@ -85,40 +91,81 @@ For conflict/error results, follow `next`. `revise`: correct the whole batch usi
         let new = compile::apply(&current.data, &compiled.splices, config.max_file_bytes)?;
         let applied = req.edits.len();
         let noop = new == current.data;
-        let meta = compile::metadata(
-            &new,
-            &compiled.changed,
-            rebased,
-            noop,
-            &compiled.unchanged,
-            compiled.unchanged_total,
-        );
-        let changed_count = compiled.splices.len();
-        let splices = compiled.splices;
-        let mut result = json!({"status":"ok","rev":current.rev,"applied":applied,"changed":changed_count,"rebased":rebased,"lines":super::data_lines(&new)});
-        if let Value::Object(map) = &mut result {
-            map.extend(meta);
-        }
+        // Projection is strictly downstream of the transaction, including
+        // readback. No error or unverified outcome can reach a content channel.
+        let committed = if noop {
+            None
+        } else {
+            Some(
+                self.commit(req.path, &current, &new, &registry, applied)
+                    .await?,
+            )
+        };
+        let mut result = json!({"status":"ok","rev":current.rev,"applied":applied,"changed":compiled.changed.len(),"rebased":rebased,"lines":super::data_lines(&new)});
         if noop {
             result["noop"] = json!(true);
         }
-        if req.include_diff {
-            match unified(req.path, &current.data, &new, config.max_diff_bytes) {
-                Some(diff) => result["diff"] = Value::String(diff),
-                None => {
-                    result["diff_notice"] = json!(format!(
-                        "Diff exceeds {} bytes. Before: {} bytes. After: {} bytes.",
-                        config.max_diff_bytes,
-                        current.data.len(),
-                        new.len()
-                    ))
+        if req.feedback != Feedback::Minimal {
+            result
+                .as_object_mut()
+                .unwrap()
+                .extend(compile::metadata(&new, &compiled, rebased, noop));
+        }
+        match req.feedback {
+            Feedback::Minimal | Feedback::Summary => {}
+            Feedback::Preview => {
+                if !self
+                    .host
+                    .allow_preview(req.path, committed.as_ref().unwrap_or(&current.version))
+                {
+                    result["preview_notice"] = json!("Preview not authorized by host.");
+                } else if noop {
+                    result["preview"] = json!([]);
+                } else {
+                    preview::render(&mut result, &new, &compiled.splices);
                 }
             }
+            Feedback::Diff => match diff::unified(
+                req.path,
+                &current.data,
+                &new,
+                &compiled.splices,
+                config.max_diff_bytes,
+            ) {
+                Ok(diff) => result["diff"] = Value::String(diff),
+                Err(notice) => {
+                    let reason = match notice {
+                        diff::Notice::TooLong => {
+                            format!("Diff exceeds {} bytes.", config.max_diff_bytes)
+                        }
+                        diff::Notice::Unrepresentable => {
+                            "Diff path cannot be represented unambiguously.".to_owned()
+                        }
+                    };
+                    result["diff_notice"] = json!(format!(
+                        "{reason} Before: {} bytes. After: {} bytes.",
+                        current.data.len(),
+                        new.len()
+                    ));
+                }
+            },
         }
-        if noop {
-            return Ok(result);
+        if let Some(version) = committed {
+            let head = registry.store(version, new, Some(current.rev.clone()), compiled.splices);
+            result["rev"] = json!(head.rev);
         }
-        if !registry::valid(&new)
+        Ok(result)
+    }
+
+    async fn commit(
+        &self,
+        path: &str,
+        current: &registry::Snapshot,
+        new: &str,
+        registry: &Registry,
+        applied: usize,
+    ) -> Result<crate::FileVersion> {
+        if !registry::valid(new)
             || new.starts_with('\u{feff}') != current.data.starts_with('\u{feff}')
         {
             let mut e = error("PRECONDITION_FAILED", "Candidate changes encoding or BOM");
@@ -128,7 +175,7 @@ For conflict/error results, follow `next`. `revise`: correct the whole batch usi
         }
         let committed = self
             .host
-            .compare_and_swap(req.path, &current.version, &current.data, &new)
+            .compare_and_swap(path, &current.version, &current.data, new)
             .await
             .map_err(|e| match e {
                 ApplyError::Refusal(reason) => refusal_error(reason),
@@ -149,7 +196,7 @@ For conflict/error results, follow `next`. `revise`: correct the whole batch usi
         } else if committed == current.version {
             Some("stamp_unchanged")
         } else {
-            match self.load(req.path, &registry).await {
+            match self.load(path, registry).await {
                 Ok((version, data)) => {
                     if version != committed {
                         Some("version_mismatch")
@@ -163,7 +210,7 @@ For conflict/error results, follow `next`. `revise`: correct the whole batch usi
             }
         };
         if let Some(reason) = failure {
-            return Ok(json!({
+            return Err(json!({
                 "status":"committed_unverified",
                 "rev":null,
                 "applied":applied,
@@ -173,9 +220,7 @@ For conflict/error results, follow `next`. `revise`: correct the whole batch usi
                 "next":"verify"
             }));
         }
-        let head = registry.store(committed, new, Some(current.rev.clone()), splices);
-        result["rev"] = json!(head.rev);
-        Ok(result)
+        Ok(committed)
     }
 }
 
@@ -196,85 +241,36 @@ fn refusal_error(reason: EditRefusal) -> Value {
     )
 }
 
-// Stop both renderers before allocating an oversized diff.
-struct DiffBuffer {
-    text: String,
-    limit: usize,
-}
-
-impl std::fmt::Write for DiffBuffer {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        if s.len() > self.limit - self.text.len() {
-            return Err(std::fmt::Error);
-        }
-        self.text.push_str(s);
-        Ok(())
-    }
-}
-
-fn unified(path: &str, old: &str, new: &str, limit: usize) -> Option<String> {
-    use std::fmt::Write;
-    if old == new {
-        return Some(String::new());
-    }
-    let mut out = DiffBuffer {
-        text: String::new(),
-        limit,
-    };
-    let a = old.lines().count();
-    let b = new.lines().count();
-    // Bound line-index memory and worst-case diff search on adversarial inputs.
-    // Above the threshold, use a deterministic whole-file hunk instead.
-    if a.saturating_add(b) <= 8192 {
-        write!(
-            out,
-            "{}",
-            similar::TextDiff::from_lines(old, new)
-                .unified_diff()
-                .header(path, path)
-                .missing_newline_hint(false)
-        )
-        .ok()?;
-        return Some(out.text);
-    }
-    let range = |n: usize| {
-        if n == 0 {
-            "0,0".into()
-        } else {
-            format!("1,{n}")
-        }
-    };
-    write!(
-        out,
-        "--- {path}\n+++ {path}\n@@ -{} +{} @@\n",
-        range(a),
-        range(b)
-    )
-    .ok()?;
-    for (sign, data) in [('-', old), ('+', new)] {
-        for line in data.split_inclusive('\n') {
-            write!(out, "{sign}{line}").ok()?;
-            if !line.ends_with('\n') {
-                out.write_char('\n').ok()?;
-            }
-        }
-    }
-    Some(out.text)
-}
 #[test]
 fn diff_limit_counts_utf8_bytes_including_headers() {
     for old in ["é".to_owned(), "é\n".repeat(8192)] {
-        let diff = unified("file", &old, "new", usize::MAX).unwrap();
-        assert_eq!(unified("file", &old, "new", diff.len() - 1), None);
-        assert_eq!(unified("file", &old, "new", diff.len()), Some(diff));
+        let splices = [super::compile::Splice {
+            span: 0..old.len(),
+            text: "new".to_owned(),
+        }];
+        let diff = diff::unified("file", &old, "new", &splices, usize::MAX).unwrap();
+        assert!(matches!(
+            diff::unified("file", &old, "new", &splices, diff.len() - 1),
+            Err(diff::Notice::TooLong)
+        ));
+        assert_eq!(
+            diff::unified("file", &old, "new", &splices, diff.len()).unwrap(),
+            diff
+        );
     }
 }
 
 #[test]
 fn large_diff_separates_unterminated_lines() {
     let old = "a\n".repeat(8192) + "old";
-    let diff = unified("file", &old, "new", usize::MAX).unwrap();
-    assert!(diff.ends_with("-old\n+new\n"));
+    let splices = [super::compile::Splice {
+        span: 0..old.len(),
+        text: "new".to_owned(),
+    }];
+    let diff = diff::unified("file", &old, "new", &splices, usize::MAX).unwrap();
+    assert!(
+        diff.ends_with("-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n")
+    );
 }
 
 #[async_trait]

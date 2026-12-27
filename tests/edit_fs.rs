@@ -232,8 +232,16 @@ fn oversized_diffs_keep_the_edit_result_bounded() {
             "edits":[{"op":"delete","range":[1,1]}]})));
         assert_eq!(result["status"], "ok");
         assert_eq!(f.data(), data.split_once('\n').map_or("", |(_, rest)| rest));
-        assert!(result.get("diff").is_none());
-        assert!(result["diff_notice"].is_string());
+        if data.contains('\n') {
+            assert_eq!(
+                result["diff"],
+                "--- a\n+++ a\n@@ -1,4 +1,3 @@\n-abcdefghij\n abcdefghij\n abcdefghij\n abcdefghij\n"
+            );
+            assert!(result.get("diff_notice").is_none());
+        } else {
+            assert!(result.get("diff").is_none());
+            assert!(result["diff_notice"].is_string());
+        }
         assert!(result.to_string().len() < 1024);
     }
 }

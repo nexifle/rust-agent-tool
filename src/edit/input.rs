@@ -4,10 +4,42 @@ use serde_json::{Map, Value, json};
 pub(super) struct Request<'a> {
     pub path: &'a str,
     pub rev: &'a str,
-    pub edits: Vec<Op<'a>>,
+    pub edits: Vec<Edit<'a>>,
     pub rebase: bool,
-    pub include_diff: bool,
+    pub feedback: Feedback,
     pub newline: Newline,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Feedback {
+    Minimal,
+    Summary,
+    Preview,
+    Diff,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Join {
+    Exact,
+    Lines,
+}
+
+pub(super) struct Edit<'a> {
+    pub op: Op<'a>,
+    guard: Option<Guard<'a>>,
+}
+impl<'a> Edit<'a> {
+    pub fn guard(&self) -> Option<&Guard<'a>> {
+        self.guard.as_ref()
+    }
+}
+pub(super) enum Guard<'a> {
+    Range {
+        first: Option<&'a str>,
+        last: Option<&'a str>,
+        contains: Option<&'a str>,
+    },
+    Prev {
+        prev: &'a str,
+    },
 }
 #[derive(Default, Clone, Copy)]
 pub(super) enum Newline {
@@ -33,6 +65,10 @@ pub(super) enum Op<'a> {
         source: Lines,
         after: i64,
     },
+    Move {
+        source: Lines,
+        after: i64,
+    },
     Substitute {
         range: Lines,
         from: &'a str,
@@ -48,6 +84,7 @@ pub(super) enum Op<'a> {
     Compose {
         range: Lines,
         parts: Vec<Part<'a>>,
+        join: Join,
     },
 }
 pub(super) enum Part<'a> {
@@ -55,13 +92,22 @@ pub(super) enum Part<'a> {
     Reference { r#ref: Lines, indent: usize },
 }
 
-const ROOT_KEYS: [&str; 6] = ["path", "rev", "edits", "rebase", "newline", "include_diff"];
+const ROOT_KEYS: [&str; 7] = [
+    "path",
+    "rev",
+    "edits",
+    "rebase",
+    "newline",
+    "include_diff",
+    "feedback",
+];
 /// Keys that can appear in an edit object at all: `op` plus the union of every
 /// op's content keys. A key outside this set is a container-shape defect that is
 /// reported before the op name is read (an unknown op cannot decide which keys
 /// are legal, but it can still be beaten by a key no op accepts).
-const SHAPE_KEYS: [&str; 11] = [
+const SHAPE_KEYS: [&str; 13] = [
     "op", "range", "text", "after", "source", "from", "to", "expect", "before", "indent", "parts",
+    "guard", "join",
 ];
 /// Allowed content keys per operation, in schema order (the order that decides
 /// the first failure inside one edit).
@@ -71,9 +117,10 @@ fn content_keys(op: &str) -> Option<&'static [&'static str]> {
         "delete" => &["range"],
         "insert" => &["after", "text"],
         "copy" => &["after", "source"],
+        "move" => &["source", "after"],
         "substitute" => &["range", "from", "to", "expect"],
         "wrap" => &["range", "before", "after", "indent"],
-        "compose" => &["range", "parts"],
+        "compose" => &["range", "parts", "join"],
         _ => return None,
     })
 }
@@ -133,6 +180,9 @@ fn after_of(obj: &Map<String, Value>) -> Result<i64> {
 /// on `expect`; a value above `i64::MAX` is accepted here and proceeds to the
 /// compile phase, where it is echoed verbatim in `expected`.
 fn expect_of(obj: &Map<String, Value>) -> Result<usize> {
+    if !obj.contains_key("expect") {
+        return Ok(1);
+    }
     let refuse = || {
         at(
             invalid("Substitute requires nonempty from and positive expect"),
@@ -216,11 +266,74 @@ fn part_of<'a>(value: &'a Value, k: usize) -> Result<Part<'a>> {
     }
     Err(at(invalid("A compose part needs text or ref"), &here))
 }
-/// One edit, in the fixed order object shape → op → fields in schema order.
-fn op_of<'a>(value: &'a Value, config: &EditConfig) -> Result<Op<'a>> {
+
+const MAX_GUARD_BYTES: usize = 4096;
+
+/// Check each borrowed string's byte length before scanning its contents.
+fn guard_string<'a>(value: Option<&'a Value>, field: &str) -> Result<Option<&'a str>> {
+    let Some(value) = value else { return Ok(None) };
+    let text = value.as_str().ok_or_else(|| bad("guard"))?;
+    if text.len() > MAX_GUARD_BYTES {
+        let mut e = at(
+            error("LIMIT_EXCEEDED", "Guard string exceeds 4096 bytes"),
+            field,
+        );
+        e["reason"] = json!("literal");
+        e["next"] = json!("revise");
+        e["limit_bytes"] = json!(MAX_GUARD_BYTES);
+        e["actual_bytes"] = json!(text.len());
+        return Err(e);
+    }
+    if (field == "guard.contains" && text.is_empty())
+        || text.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+    {
+        return Err(bad(field));
+    }
+    Ok(Some(text))
+}
+
+fn guard_of<'a>(value: &'a Value, op: &Op<'_>) -> Result<Guard<'a>> {
+    let point = match op {
+        Op::Insert { after, .. } | Op::Copy { after, .. } => Some(*after),
+        _ => None,
+    };
+    let obj = value.as_object().ok_or_else(|| bad("guard"))?;
+    let keys: &[&str] = if point.is_some() {
+        &["prev"]
+    } else {
+        &["first", "last", "contains"]
+    };
+    // All keys and types must be valid before any string's length/content check.
+    if obj.is_empty()
+        || obj
+            .iter()
+            .any(|(key, value)| !keys.contains(&key.as_str()) || !value.is_string())
+    {
+        return Err(bad("guard"));
+    }
+    if let Some(after) = point {
+        let prev = guard_string(obj.get("prev"), "guard.prev")?.ok_or_else(|| bad("guard"))?;
+        if after == 0 {
+            return Err(bad("guard.prev"));
+        }
+        Ok(Guard::Prev { prev })
+    } else {
+        Ok(Guard::Range {
+            first: guard_string(obj.get("first"), "guard.first")?,
+            last: guard_string(obj.get("last"), "guard.last")?,
+            contains: guard_string(obj.get("contains"), "guard.contains")?,
+        })
+    }
+}
+
+/// One edit: object shape → op-specific shape → content fields → guard.
+fn op_of<'a>(value: &'a Value, config: &EditConfig) -> Result<Edit<'a>> {
     let here = || at(invalid("Invalid edit operation or fields"), "");
     let obj = value.as_object().ok_or_else(here)?;
-    if obj.len() > 5 || obj.keys().any(|key| !SHAPE_KEYS.contains(&key.as_str())) {
+    let guard = obj.get("guard");
+    if (guard.is_none() && obj.len() > 5)
+        || obj.keys().any(|key| !SHAPE_KEYS.contains(&key.as_str()))
+    {
         return Err(here());
     }
     let name = obj
@@ -228,13 +341,17 @@ fn op_of<'a>(value: &'a Value, config: &EditConfig) -> Result<Op<'a>> {
         .and_then(Value::as_str)
         .ok_or_else(|| bad("op"))?;
     let keys = content_keys(name).ok_or_else(|| bad("op"))?;
-    if obj
-        .keys()
-        .any(|key| key != "op" && !keys.contains(&key.as_str()))
+    if guard.is_some() && matches!(name, "substitute" | "move") {
+        return Err(bad("guard"));
+    }
+    if (guard.is_some() && obj.len() > keys.len() + 2)
+        || obj
+            .keys()
+            .any(|key| key != "op" && key != "guard" && !keys.contains(&key.as_str()))
     {
         return Err(here());
     }
-    Ok(match name {
+    let op = match name {
         "replace" => Op::Replace {
             range: lines(obj, "range", "range")?,
             text: string(obj, "text", "text")?,
@@ -249,6 +366,10 @@ fn op_of<'a>(value: &'a Value, config: &EditConfig) -> Result<Op<'a>> {
         "copy" => Op::Copy {
             after: after_of(obj)?,
             source: lines(obj, "source", "source")?,
+        },
+        "move" => Op::Move {
+            source: lines(obj, "source", "source")?,
+            after: after_of(obj)?,
         },
         "substitute" => {
             let range = lines(obj, "range", "range")?;
@@ -281,14 +402,26 @@ fn op_of<'a>(value: &'a Value, config: &EditConfig) -> Result<Op<'a>> {
         _ => Op::Compose {
             range: lines(obj, "range", "range")?,
             parts: parts_of(obj, config)?,
+            join: match obj.get("join") {
+                None => Join::Exact,
+                Some(value) => match value.as_str() {
+                    Some("exact") => Join::Exact,
+                    Some("lines") => Join::Lines,
+                    _ => return Err(bad("join")),
+                },
+            },
         },
-    })
+    };
+    let guard = guard.map(|value| guard_of(value, &op)).transpose()?;
+    Ok(Edit { op, guard })
 }
 
 pub(super) fn parse<'a>(input: &'a Value, config: &EditConfig) -> Result<Request<'a>> {
     let root = || {
         at(
-            invalid("Expected path, rev, edits and optional rebase, newline, include_diff"),
+            invalid(
+                "Expected path, rev, edits and optional rebase, newline, feedback or include_diff",
+            ),
             "",
         )
     };
@@ -325,11 +458,28 @@ pub(super) fn parse<'a>(input: &'a Value, config: &EditConfig) -> Result<Request
             _ => return Err(at(invalid("newline must be auto, lf or crlf"), "newline")),
         },
     };
-    let include_diff = match obj.get("include_diff") {
-        None => false,
-        Some(value) => value
-            .as_bool()
-            .ok_or_else(|| at(invalid("include_diff must be a boolean"), "include_diff"))?,
+    let feedback = match (obj.get("feedback"), obj.get("include_diff")) {
+        (Some(_), Some(_)) => {
+            return Err(at(
+                invalid("Use feedback or include_diff, not both"),
+                "feedback",
+            ));
+        }
+        (Some(mode), None) => match mode.as_str() {
+            Some("minimal") => Feedback::Minimal,
+            Some("summary") => Feedback::Summary,
+            Some("preview") => Feedback::Preview,
+            Some("diff") => Feedback::Diff,
+            _ => return Err(at(invalid("Invalid feedback mode"), "feedback")),
+        },
+        (None, Some(Value::Bool(true))) => Feedback::Diff,
+        (None, None | Some(Value::Bool(false))) => Feedback::Summary,
+        (None, Some(_)) => {
+            return Err(at(
+                invalid("include_diff must be a boolean"),
+                "include_diff",
+            ));
+        }
     };
     let mut edits = Vec::with_capacity(edits_value.len());
     for (index, value) in edits_value.iter().enumerate() {
@@ -344,7 +494,7 @@ pub(super) fn parse<'a>(input: &'a Value, config: &EditConfig) -> Result<Request
         rev,
         edits,
         rebase,
-        include_diff,
+        feedback,
         newline,
     })
 }
@@ -356,12 +506,19 @@ pub(super) fn schema(config: &EditConfig) -> Value {
     let wrapper = json!({"type":"string","minLength":1,"pattern":r"^[^\r\n\u0000]+(?:\r?\n)?$"});
     let after = json!({"type":"integer","minimum":0});
     let indent = json!({"type":"integer","minimum":0,"maximum":256});
+    // JSON Schema counts characters; the parser enforces the UTF-8 byte limit.
+    let guard_line =
+        json!({"type":"string","maxLength":MAX_GUARD_BYTES,"pattern":r"^[^\r\n\u0000]*$"});
+    let mut guard_contains = guard_line.clone();
+    guard_contains["minLength"] = json!(1);
+    let range_guard = json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":{"first":guard_line,"last":guard_line,"contains":guard_contains}});
+    let point_guard = json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":{"prev":guard_line}});
     let object = |fields: Value| {
         let required: Vec<_> = fields
             .as_object()
             .unwrap()
             .keys()
-            .filter(|k| *k != "indent")
+            .filter(|k| !matches!(k.as_str(), "indent" | "guard" | "expect" | "join"))
             .collect();
         json!({"type":"object","properties":fields,"required":required,"additionalProperties":false})
     };
@@ -371,22 +528,35 @@ pub(super) fn schema(config: &EditConfig) -> Value {
     };
     let parts = json!({"type":"array","minItems":1,"maxItems":config.max_parts,"items":{"oneOf":[object(json!({"text":string})),object(json!({"ref":lines,"indent":indent}))]}});
     let operations = [
-        op("replace", json!({"range":lines,"text":string})),
-        op("delete", json!({"range":lines})),
-        op("insert", json!({"after":after,"text":string})),
-        op("copy", json!({"after":after,"source":lines})),
+        op(
+            "replace",
+            json!({"range":lines,"text":string,"guard":range_guard}),
+        ),
+        op("delete", json!({"range":lines,"guard":range_guard})),
+        op(
+            "insert",
+            json!({"after":after,"text":string,"guard":point_guard}),
+        ),
+        op(
+            "copy",
+            json!({"after":after,"source":lines,"guard":point_guard}),
+        ),
+        op("move", json!({"source":lines,"after":after})),
         op(
             "substitute",
-            json!({"range":lines,"from":{"type":"string","minLength":1},"to":string,"expect":{"type":"integer","minimum":1}}),
+            json!({"range":lines,"from":{"type":"string","minLength":1},"to":string,"expect":{"type":"integer","minimum":1,"default":1}}),
         ),
         op(
             "wrap",
-            json!({"range":lines,"before":wrapper,"after":wrapper,"indent":indent}),
+            json!({"range":lines,"before":wrapper,"after":wrapper,"indent":indent,"guard":range_guard}),
         ),
-        op("compose", json!({"range":lines,"parts":parts})),
+        op(
+            "compose",
+            json!({"range":lines,"parts":parts,"join":{"type":"string","enum":["exact","lines"],"default":"exact"},"guard":range_guard}),
+        ),
     ];
-    json!({"type":"object","additionalProperties":false,"required":["path","rev","edits"],"properties":{
-"path":{"type":"string","minLength":1},"rev":{"type":"string","minLength":1},"edits":{"type":"array","minItems":1,"maxItems":config.max_edits,"items":{"oneOf":operations}},"rebase":{"type":"boolean","default":true},"newline":{"type":"string","enum":["auto","lf","crlf"]},"include_diff":{"type":"boolean","default":false}}})
+    json!({"type":"object","additionalProperties":false,"required":["path","rev","edits"],"not":{"required":["feedback","include_diff"]},"properties":{
+"path":{"type":"string","minLength":1},"rev":{"type":"string","minLength":1},"edits":{"type":"array","description":"One atomic batch against rev. Use separate sequential calls when requested. Follow `next` for recovery. Start the next change only after `ok` or a fresh read confirms the previous change after `committed_unverified`.","minItems":1,"maxItems":config.max_edits,"items":{"oneOf":operations}},"rebase":{"type":"boolean","default":true},"newline":{"type":"string","enum":["auto","lf","crlf"]},"feedback":{"type":"string","enum":["minimal","summary","preview","diff"],"description":"For a patch, select diff on the call that changes the file. Summary (default) and minimal return no patch. Do not combine with include_diff."},"include_diff":{"type":"boolean","description":"Legacy alias: true = diff, false = summary."}}})
 }
 
 #[cfg(test)]
