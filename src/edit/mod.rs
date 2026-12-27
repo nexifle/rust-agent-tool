@@ -4,52 +4,31 @@ mod compile;
 mod config;
 mod diff;
 mod input;
+mod outcome;
 mod preview;
 mod registry;
 mod sink;
 mod tool;
 
 pub use config::EditConfig;
+pub(crate) use outcome::{EditCode, Failure};
 pub use registry::EditSession;
-use serde_json::{Value, json};
 pub use sink::{ApplyError, EditRefusal, EditSink, FileVersion};
 pub use tool::EditTool;
-type Result<T> = std::result::Result<T, Value>;
-/// Next action suggested for a code whose cause does not refine it.
-fn default_next(code: &str) -> &'static str {
-    match code {
-        "TARGET_MODIFIED" | "GUARD_MISMATCH" => "read_target",
-        "STALE_REVISION" | "EXTERNAL_CHANGE" | "CONCURRENT_CHANGE" => "read_file",
-        "INVALID_REQUEST"
-        | "INVALID_RANGE"
-        | "NEWLINE_POLICY"
-        | "OVERLAP"
-        | "PRECONDITION_FAILED" => "revise",
-        // Everything else stops. A code without an enumerated revise default is
-        // never a licence to resend the request; `LIMIT_EXCEEDED` refines itself
-        // at the failing site (`stop` for `file`, `revise` for the others).
-        _ => "stop",
+type Result<T> = std::result::Result<T, Failure>;
+fn error(code: EditCode, message: &str) -> Failure {
+    Failure {
+        code,
+        message: message.into(),
+        diagnostic: Box::default(),
     }
 }
-fn error(code: &str, message: &str) -> Value {
-    let conflict = matches!(
-        code,
-        "STALE_REVISION"
-            | "TARGET_MODIFIED"
-            | "GUARD_MISMATCH"
-            | "EXTERNAL_CHANGE"
-            | "OVERLAP"
-            | "CONCURRENT_CHANGE"
-            | "PRECONDITION_FAILED"
-    );
-    json!({"status":if conflict {"conflict"}else{"error"},"code":format!("AGT_EDIT_{code}"),"message":message,"next":default_next(code)})
-}
-fn invalid(message: &str) -> Value {
-    error("INVALID_REQUEST", message)
+fn invalid(message: &str) -> Failure {
+    error(EditCode::InvalidRequest, message)
 }
 /// Close a diagnostic on a closed field path (never an untrusted token).
-fn at(mut e: Value, field: &str) -> Value {
-    e["field"] = json!(field);
+fn at(mut e: Failure, field: &str) -> Failure {
+    e.diagnostic.field = Some(field.into());
     e
 }
 /// Bounded compose part field path; `k` is a validated part index.
@@ -60,34 +39,32 @@ fn part_here(k: usize) -> String {
     format!("parts[{k}]")
 }
 /// `LIMIT_EXCEEDED` on a measured size (`file`, `output`, `literal`).
-fn limit_exceeded(reason: &str, limit: usize, actual: u64, next: &str) -> Value {
-    let mut e = error("LIMIT_EXCEEDED", "File or replacement exceeds byte limit");
-    e["reason"] = json!(reason);
-    e["limit_bytes"] = json!(limit);
-    e["actual_bytes"] = json!(actual);
-    e["next"] = json!(next);
-    e
-}
-/// `LIMIT_EXCEEDED` on the running batch budget (running sum, no measurement).
-fn limit_batch(limit: usize, field: &str) -> Value {
-    let mut e = error("LIMIT_EXCEEDED", "File or replacement exceeds byte limit");
-    e["reason"] = json!("batch");
-    e["limit_bytes"] = json!(limit);
-    e["field"] = json!(field);
-    e["next"] = json!("revise");
-    e
-}
-
-/// `LIMIT_EXCEEDED` on the separate raw-span scan budget for `guard.contains`.
-fn guard_scan_limit(limit: usize) -> Value {
+fn limit_exceeded(reason: &'static str, limit: usize, actual: u64) -> Failure {
     let mut e = error(
-        "LIMIT_EXCEEDED",
-        "Guard contains scan exceeds the byte budget",
+        EditCode::LimitExceeded,
+        "File or replacement exceeds byte limit",
     );
-    e["reason"] = json!("batch");
-    e["limit_bytes"] = json!(limit);
-    e["field"] = json!("guard.contains");
-    e["next"] = json!("revise");
+    e.diagnostic.reason = Some(reason);
+    e.diagnostic.limit_bytes = Some(limit);
+    e.diagnostic.actual_bytes = Some(actual);
+    e
+}
+/// Batch budgets report no partial measurement.
+fn limit_batch(limit: usize, field: &str) -> Failure {
+    let mut e = at(
+        error(
+            EditCode::LimitExceeded,
+            "File or replacement exceeds byte limit",
+        ),
+        field,
+    );
+    e.diagnostic.reason = Some("batch");
+    e.diagnostic.limit_bytes = Some(limit);
+    e
+}
+fn guard_scan_limit(limit: usize) -> Failure {
+    let mut e = limit_batch(limit, "guard.contains");
+    e.message = "Guard contains scan exceeds the byte budget".into();
     e
 }
 

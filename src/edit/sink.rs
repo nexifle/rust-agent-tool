@@ -51,6 +51,15 @@ pub enum ApplyError {
 /// Atomic commit capability, paired with [crate::ReadSource] on the same host.
 #[crate::async_trait]
 pub trait EditSink: Send + Sync {
+    /// Explicitly authorize a range-free substitute for this principal, path
+    /// and exact current version, including search and disclosure of match
+    /// locations throughout the file. Defaults to denial (FORBIDDEN). Neither
+    /// a read (even a full one), preview nor diff permission implies this grant.
+    /// Decide synchronously without I/O or re-entering the session. This does
+    /// not replace authorization in compare_and_swap.
+    fn allow_global_search(&self, _path: &str, _version: &FileVersion) -> bool {
+        false
+    }
     /// May this principal see bounded excerpts of the verified result at
     /// `path` and this exact `version`? Defaults to denial, which returns a
     /// summary with a notice and does not cancel the edit. Called only for

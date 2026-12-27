@@ -1,3 +1,4 @@
+use super::{EditCode, Failure};
 use super::{EditConfig, Result, at, error, invalid, part_here, part_path, registry::valid};
 use serde_json::{Map, Value, json};
 
@@ -6,6 +7,7 @@ pub(super) struct Request<'a> {
     pub rev: &'a str,
     pub edits: Vec<Edit<'a>>,
     pub rebase: bool,
+    pub ordered: bool,
     pub feedback: Feedback,
     pub newline: Newline,
 }
@@ -70,16 +72,10 @@ pub(super) enum Op<'a> {
         after: i64,
     },
     Substitute {
-        range: Lines,
+        range: Option<Lines>,
         from: &'a str,
         to: &'a str,
         expect: usize,
-    },
-    Wrap {
-        range: Lines,
-        before: &'a str,
-        after: &'a str,
-        indent: usize,
     },
     Compose {
         range: Lines,
@@ -92,7 +88,7 @@ pub(super) enum Part<'a> {
     Reference { r#ref: Lines, indent: usize },
 }
 
-const ROOT_KEYS: [&str; 7] = [
+const ROOT_KEYS: [&str; 8] = [
     "path",
     "rev",
     "edits",
@@ -100,14 +96,14 @@ const ROOT_KEYS: [&str; 7] = [
     "newline",
     "include_diff",
     "feedback",
+    "boundary",
 ];
 /// Keys that can appear in an edit object at all: `op` plus the union of every
 /// op's content keys. A key outside this set is a container-shape defect that is
 /// reported before the op name is read (an unknown op cannot decide which keys
 /// are legal, but it can still be beaten by a key no op accepts).
-const SHAPE_KEYS: [&str; 13] = [
-    "op", "range", "text", "after", "source", "from", "to", "expect", "before", "indent", "parts",
-    "guard", "join",
+const SHAPE_KEYS: [&str; 11] = [
+    "op", "range", "text", "after", "source", "from", "to", "expect", "parts", "guard", "join",
 ];
 /// Allowed content keys per operation, in schema order (the order that decides
 /// the first failure inside one edit).
@@ -119,12 +115,11 @@ fn content_keys(op: &str) -> Option<&'static [&'static str]> {
         "copy" => &["after", "source"],
         "move" => &["source", "after"],
         "substitute" => &["range", "from", "to", "expect"],
-        "wrap" => &["range", "before", "after", "indent"],
         "compose" => &["range", "parts", "join"],
         _ => return None,
     })
 }
-fn bad(field: &str) -> Value {
+fn bad(field: &str) -> Failure {
     at(invalid("Invalid edit operation or fields"), field)
 }
 /// Required string that is also a valid literal (no bare CR or NUL).
@@ -151,7 +146,10 @@ fn lines(obj: &Map<String, Value>, key: &str, field: &str) -> Result<Lines> {
         match (value.as_i64(), value.as_u64()) {
             (Some(n), _) => out[slot] = n,
             (None, Some(_)) => {
-                return Err(at(error("INVALID_RANGE", "Range outside revision"), field));
+                return Err(at(
+                    error(EditCode::InvalidRange, "Range outside revision"),
+                    field,
+                ));
             }
             _ => return Err(bad(field)),
         }
@@ -166,8 +164,11 @@ fn after_of(obj: &Map<String, Value>) -> Result<i64> {
         Some(value) => match (value.as_i64(), value.as_u64()) {
             (Some(n), _) => Ok(n),
             (None, Some(n)) => {
-                let mut e = at(error("INVALID_RANGE", "After outside revision"), "after");
-                e["after"] = json!(n);
+                let mut e = at(
+                    error(EditCode::InvalidRange, "After outside revision"),
+                    "after",
+                );
+                e.diagnostic.after = Some(n.into());
                 Err(e)
             }
             _ => Err(bad("after")),
@@ -275,13 +276,12 @@ fn guard_string<'a>(value: Option<&'a Value>, field: &str) -> Result<Option<&'a 
     let text = value.as_str().ok_or_else(|| bad("guard"))?;
     if text.len() > MAX_GUARD_BYTES {
         let mut e = at(
-            error("LIMIT_EXCEEDED", "Guard string exceeds 4096 bytes"),
+            error(EditCode::LimitExceeded, "Guard string exceeds 4096 bytes"),
             field,
         );
-        e["reason"] = json!("literal");
-        e["next"] = json!("revise");
-        e["limit_bytes"] = json!(MAX_GUARD_BYTES);
-        e["actual_bytes"] = json!(text.len());
+        e.diagnostic.reason = Some("literal");
+        e.diagnostic.limit_bytes = Some(MAX_GUARD_BYTES);
+        e.diagnostic.actual_bytes = Some(text.len() as u64);
         return Err(e);
     }
     if (field == "guard.contains" && text.is_empty())
@@ -372,7 +372,10 @@ fn op_of<'a>(value: &'a Value, config: &EditConfig) -> Result<Edit<'a>> {
             after: after_of(obj)?,
         },
         "substitute" => {
-            let range = lines(obj, "range", "range")?;
+            let range = obj
+                .get("range")
+                .map(|_| lines(obj, "range", "range"))
+                .transpose()?;
             let from = string(obj, "from", "from")?;
             if from.is_empty() {
                 return Err(at(
@@ -380,26 +383,22 @@ fn op_of<'a>(value: &'a Value, config: &EditConfig) -> Result<Edit<'a>> {
                     "from",
                 ));
             }
+            let to = string(obj, "to", "to")?;
+            let expect = expect_of(obj)?;
+            if range.is_none() && expect != 1 {
+                return Err(at(
+                    invalid("Substitute without range requires expect 1"),
+                    "expect",
+                ));
+            }
             Op::Substitute {
                 range,
                 from,
-                to: string(obj, "to", "to")?,
-                expect: expect_of(obj)?,
+                to,
+                expect,
             }
         }
-        "wrap" => {
-            let range = lines(obj, "range", "range")?;
-            let before = string(obj, "before", "before")?;
-            let after = string(obj, "after", "after")?;
-            let indent = indent_of(obj, "indent")?;
-            Op::Wrap {
-                range,
-                before,
-                after,
-                indent,
-            }
-        }
-        _ => Op::Compose {
+        "compose" => Op::Compose {
             range: lines(obj, "range", "range")?,
             parts: parts_of(obj, config)?,
             join: match obj.get("join") {
@@ -411,6 +410,7 @@ fn op_of<'a>(value: &'a Value, config: &EditConfig) -> Result<Edit<'a>> {
                 },
             },
         },
+        _ => return Err(bad("op")),
     };
     let guard = guard.map(|value| guard_of(value, &op)).transpose()?;
     Ok(Edit { op, guard })
@@ -481,10 +481,23 @@ pub(super) fn parse<'a>(input: &'a Value, config: &EditConfig) -> Result<Request
             ));
         }
     };
+    let ordered = match obj.get("boundary") {
+        None => false,
+        Some(value) => match value.as_str() {
+            Some("strict") => false,
+            Some("ordered") => true,
+            _ => {
+                return Err(at(
+                    invalid("boundary must be strict or ordered"),
+                    "boundary",
+                ));
+            }
+        },
+    };
     let mut edits = Vec::with_capacity(edits_value.len());
     for (index, value) in edits_value.iter().enumerate() {
         let op = op_of(value, config).map_err(|mut e| {
-            e["edit_index"] = json!(index);
+            e.diagnostic.edit_index = Some(index);
             e
         })?;
         edits.push(op);
@@ -494,6 +507,7 @@ pub(super) fn parse<'a>(input: &'a Value, config: &EditConfig) -> Result<Request
         rev,
         edits,
         rebase,
+        ordered,
         feedback,
         newline,
     })
@@ -503,7 +517,6 @@ pub(super) fn schema(config: &EditConfig) -> Value {
     let lines =
         json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":1}});
     let string = json!({"type":"string"});
-    let wrapper = json!({"type":"string","minLength":1,"pattern":r"^[^\r\n\u0000]+(?:\r?\n)?$"});
     let after = json!({"type":"integer","minimum":0});
     let indent = json!({"type":"integer","minimum":0,"maximum":256});
     // JSON Schema counts characters; the parser enforces the UTF-8 byte limit.
@@ -547,16 +560,16 @@ pub(super) fn schema(config: &EditConfig) -> Value {
             json!({"range":lines,"from":{"type":"string","minLength":1},"to":string,"expect":{"type":"integer","minimum":1,"default":1}}),
         ),
         op(
-            "wrap",
-            json!({"range":lines,"before":wrapper,"after":wrapper,"indent":indent,"guard":range_guard}),
-        ),
-        op(
             "compose",
             json!({"range":lines,"parts":parts,"join":{"type":"string","enum":["exact","lines"],"default":"exact"},"guard":range_guard}),
         ),
+        op(
+            "substitute",
+            json!({"from":{"type":"string","minLength":1},"to":string,"expect":{"type":"integer","const":1,"default":1}}),
+        ),
     ];
     json!({"type":"object","additionalProperties":false,"required":["path","rev","edits"],"not":{"required":["feedback","include_diff"]},"properties":{
-"path":{"type":"string","minLength":1},"rev":{"type":"string","minLength":1},"edits":{"type":"array","description":"One atomic batch against rev. If separate changes are requested, call sequentially. Follow `next` for recovery; advance only on `ok` or a fresh read confirming a `committed_unverified` write.","minItems":1,"maxItems":config.max_edits,"items":{"oneOf":operations}},"rebase":{"type":"boolean","default":true},"newline":{"type":"string","enum":["auto","lf","crlf"]},"feedback":{"type":"string","enum":["minimal","summary","preview","diff"],"description":"For a patch, select diff on the modifying call. Summary (default) and minimal omit patches. Never combine with include_diff."},"include_diff":{"type":"boolean","description":"Legacy: true=diff, false=summary."}}})
+"path":{"type":"string","minLength":1},"rev":{"type":"string","minLength":1},"edits":{"type":"array","description":"One atomic batch against rev. Run separately requested steps in order. Follow `next` and the tool's recovery rules.","minItems":1,"maxItems":config.max_edits,"items":{"oneOf":operations}},"rebase":{"type":"boolean","default":true},"boundary":{"type":"string","enum":["strict","ordered"],"default":"strict"},"newline":{"type":"string","enum":["auto","lf","crlf"]},"feedback":{"type":"string","enum":["minimal","summary","preview","diff"],"description":"For a patch, select diff on the modifying call. Summary (default) and minimal omit patches. Never combine with include_diff."},"include_diff":{"type":"boolean","description":"Legacy: true=diff, false=summary."}}})
 }
 
 #[cfg(test)]
@@ -564,9 +577,11 @@ mod tests {
     use super::*;
     use crate::path::MAX_MODEL_PATH_BYTES;
 
-    fn validate(path: &str) -> Result<()> {
+    fn validate(path: &str) -> std::result::Result<(), Value> {
         let input = json!({"path":path,"rev":"r","edits":[{"op":"delete","range":[1,1]}]});
-        parse(&input, &EditConfig::default()).map(|_| ())
+        parse(&input, &EditConfig::default())
+            .map(|_| ())
+            .map_err(|e| super::super::outcome::EditOutcome::from(e).render())
     }
 
     #[test]

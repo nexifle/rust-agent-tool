@@ -1,13 +1,26 @@
 //! Authorized projection of verified result rows. No file-sized line index.
 use super::compile::{Splice, placements};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::json;
+
+#[derive(Serialize)]
+struct Window {
+    start: usize,
+    text: String,
+}
+#[derive(Default, Serialize)]
+pub(super) struct Preview {
+    preview: Vec<Window>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    preview_truncated: bool,
+}
 
 const WINDOWS: usize = 3;
 const ROWS: usize = 12;
 const BYTES: usize = 2048;
 
 /// Return the largest prefix of whole selected rows that fits all three limits.
-pub(super) fn render(result: &mut Value, new: &str, splices: &[Splice]) {
+pub(super) fn render(new: &str, splices: &[Splice]) -> Preview {
     let body = new.strip_prefix('\u{feff}').unwrap_or(new);
     let mut pos = new.len() - body.len();
     let mut spans = placements(splices).map(|(_, span)| span).peekable();
@@ -42,7 +55,8 @@ pub(super) fn render(result: &mut Value, new: &str, splices: &[Splice]) {
         })
         .peekable();
 
-    let mut windows: Vec<Value> = Vec::new();
+    let mut windows: Vec<Window> = Vec::new();
+    let mut truncated = false;
     let (mut left, mut previous) = (false, false);
     let (mut remaining_rows, mut remaining_bytes) = (ROWS, BYTES - 2); // []
     while let Some((line, row, own, boundary)) = marked.next() {
@@ -57,7 +71,7 @@ pub(super) fn render(result: &mut Value, new: &str, splices: &[Splice]) {
             || (!previous && windows.len() == WINDOWS)
             || row.len() > remaining_bytes
         {
-            result["preview_truncated"] = json!(true);
+            truncated = true;
             break;
         }
         // Extending a string leaves both quotes in place. A new object also
@@ -68,20 +82,23 @@ pub(super) fn render(result: &mut Value, new: &str, splices: &[Splice]) {
             json!({"start":line, "text":row}).to_string().len() + usize::from(!windows.is_empty())
         };
         if cost > remaining_bytes {
-            result["preview_truncated"] = json!(true);
+            truncated = true;
             break;
         }
         remaining_bytes -= cost;
         remaining_rows -= 1;
         if previous {
-            let Value::String(text) = &mut windows.last_mut().unwrap()["text"] else {
-                unreachable!()
-            };
-            text.push_str(row);
+            windows.last_mut().unwrap().text.push_str(row);
         } else {
-            windows.push(json!({"start":line, "text":row}));
+            windows.push(Window {
+                start: line,
+                text: row.into(),
+            });
         }
         previous = true;
     }
-    result["preview"] = Value::Array(windows);
+    Preview {
+        preview: windows,
+        preview_truncated: truncated,
+    }
 }

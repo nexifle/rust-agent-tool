@@ -1,10 +1,11 @@
+use super::{EditCode, Failure};
 use super::{
     EditConfig, Result, at, error, guard_scan_limit,
     input::{Edit, Guard, Join, Lines, Newline, Op, Part, Request},
-    invalid, limit_batch, limit_exceeded, part_path,
+    limit_batch, limit_exceeded, part_path,
     registry::{Snapshot, with_rev},
 };
-use serde_json::{Value, json};
+use serde::Serialize;
 use std::ops::Range;
 type Span = Range<usize>;
 #[derive(Clone)]
@@ -25,24 +26,40 @@ pub(super) fn placements(events: &[Splice]) -> impl Iterator<Item = (&Splice, Sp
     })
 }
 
-/// A single logical operation. A move reserves a second footprint even when
-/// stationary; only an active move executes its deletion and insertion.
+/// The read set is validated eagerly against the immutable snapshots in
+/// Compiler::map. Only physical writes are retained for batch collision checks.
 struct Plan {
-    result: Splice,
-    source: Option<Span>,
+    writes: Vec<Splice>,
+    // Candidate for the legacy F1.3 logical row projection, never a write.
+    single_area: Option<Span>,
     stationary: bool,
     closing_bytes: usize,
+    // Search operations are charged for the full expansion, including gaps.
+    charge: usize,
 }
-impl Plan {
-    fn footprints(&self) -> impl Iterator<Item = (&Span, &'static str)> {
-        let span = &self.result.span;
-        self.source
-            .iter()
-            .map(|s| (s, "source"))
-            .chain(std::iter::once((
-                span,
-                if span.is_empty() { "after" } else { "range" },
-            )))
+const MAX_SPLICES: usize = 4096;
+fn reserve(remaining: &mut usize, count: usize) -> Result<()> {
+    *remaining = remaining.checked_sub(count).ok_or_else(|| {
+        let mut e = error(EditCode::LimitExceeded, "Too many splices in batch");
+        e.diagnostic.reason = Some("splices");
+        e.diagnostic.limit = Some(MAX_SPLICES);
+        e
+    })?;
+    Ok(())
+}
+fn key(span: &Span, index: usize) -> (usize, bool, usize) {
+    (span.start, !span.is_empty(), index)
+}
+fn ordinary(op: &Op) -> bool {
+    !matches!(op, Op::Move { .. } | Op::Substitute { .. })
+}
+fn batch_conflict(a: &Span, b: &Span, ordered_pair: bool) -> bool {
+    if ordered_pair {
+        // Strict inequalities keep interior points and positive intersections
+        // conflicting, while admitting equal points and endpoint contact.
+        a.start < b.end && b.start < a.end
+    } else {
+        overlap(a, b)
     }
 }
 
@@ -58,8 +75,12 @@ fn transform(span: &mut Span, event: &Splice) -> bool {
         return false;
     }
     if event.span.end <= span.start {
-        span.start = span.start - event.span.len() + event.text.len();
-        span.end = span.end - event.span.len() + event.text.len();
+        // A descending journal can transiently be longer than the final head.
+        let Some(end) = (span.end - event.span.len()).checked_add(event.text.len()) else {
+            return false;
+        };
+        span.start = end - span.len();
+        span.end = end;
     }
     true
 }
@@ -81,7 +102,7 @@ pub(super) fn apply(data: &str, events: &[Splice], max: usize) -> Result<String>
         .saturating_sub(removed)
         .saturating_add(inserted);
     if candidate > max as u64 {
-        return Err(limit_exceeded("output", max, candidate, "revise"));
+        return Err(limit_exceeded("output", max, candidate));
     }
     let mut out = String::with_capacity(candidate as usize);
     let mut pos = 0;
@@ -105,29 +126,18 @@ fn expansion_bytes(old: usize, from: usize, to: usize, count: usize) -> u64 {
     kept.saturating_add((count as u64).saturating_mul(to as u64))
 }
 
-fn wrapper_line<'a>(raw: &'a str, field: &str) -> Result<&'a str> {
-    let line = raw
-        .strip_suffix("\r\n")
-        .or_else(|| raw.strip_suffix('\n'))
-        .unwrap_or(raw);
-    if line.is_empty() || line.contains(['\r', '\n', '\0']) {
-        return Err(at(
-            invalid("Wrap requires nonempty single lines without NUL"),
-            field,
-        ));
-    }
-    Ok(line)
-}
-
 fn without_terminator(raw: &str) -> &str {
     raw.strip_suffix("\r\n")
         .or_else(|| raw.strip_suffix('\n'))
         .unwrap_or(raw)
 }
 
-fn guard_mismatch(field: &'static str) -> Value {
+fn guard_mismatch(field: &'static str) -> Failure {
     at(
-        error("GUARD_MISMATCH", "Guard does not match the base snapshot"),
+        error(
+            EditCode::GuardMismatch,
+            "Guard does not match the base snapshot",
+        ),
         field,
     )
 }
@@ -185,16 +195,11 @@ impl<'a> Compiler<'a> {
         field: &str,
         range: Option<Lines>,
         after: Option<i64>,
-    ) -> Value {
-        let mut e = error("INVALID_RANGE", message);
-        e["field"] = json!(field);
-        e["lines"] = json!(super::body_lines(self.base.body()));
-        if let Some([a, b]) = range {
-            e["range"] = json!([a, b]);
-        }
-        if let Some(n) = after {
-            e["after"] = json!(n);
-        }
+    ) -> Failure {
+        let mut e = at(error(EditCode::InvalidRange, message), field);
+        e.diagnostic.lines = Some(self.offsets.len() - 1);
+        e.diagnostic.range = range;
+        e.diagnostic.after = after.map(i128::from);
         e
     }
     fn span(&self, pair @ [a, b]: Lines, field: &str) -> Result<Span> {
@@ -228,14 +233,12 @@ impl<'a> Compiler<'a> {
             || self.current.data.get(mapped.clone()) != Some(&self.base.data[span])
         {
             let mut e = with_rev(
-                "TARGET_MODIFIED",
+                EditCode::TargetModified,
                 "Target or dependency changed",
                 self.current,
             );
-            e["field"] = json!(field);
-            if let Some([a, b]) = range {
-                e["range"] = json!([a, b]);
-            }
+            e.diagnostic.field = Some(field.into());
+            e.diagnostic.range = range;
             return Err(e);
         }
         Ok(mapped)
@@ -250,13 +253,11 @@ impl<'a> Compiler<'a> {
     fn newline(&self, field: &str, echo: Option<Lines>) -> Result<&str> {
         self.eol.ok_or_else(|| {
             let mut e = error(
-                "NEWLINE_POLICY",
+                EditCode::NewlinePolicy,
                 "Mixed newline file requires explicit lf or crlf",
             );
-            e["field"] = json!(field);
-            if let Some([a, b]) = echo {
-                e["range"] = json!([a, b]);
-            }
+            e.diagnostic.field = Some(field.into());
+            e.diagnostic.range = echo;
             e
         })
     }
@@ -269,14 +270,14 @@ impl<'a> Compiler<'a> {
         let max = self.config.max_file_bytes;
         if value.len() > max.saturating_mul(2) {
             return Err(at(
-                limit_exceeded("literal", max, value.len() as u64, "revise"),
+                limit_exceeded("literal", max, value.len() as u64),
                 field,
             ));
         }
         if !value.contains('\n') {
             if value.len() > max {
                 return Err(at(
-                    limit_exceeded("literal", max, value.len() as u64, "revise"),
+                    limit_exceeded("literal", max, value.len() as u64),
                     field,
                 ));
             }
@@ -295,10 +296,7 @@ impl<'a> Compiler<'a> {
                 .saturating_add(body.len())
                 .saturating_add(terminator.len());
             if size > max {
-                return Err(at(
-                    limit_exceeded("literal", max, size as u64, "revise"),
-                    field,
-                ));
+                return Err(at(limit_exceeded("literal", max, size as u64), field));
             }
             out.push_str(body);
             out.push_str(terminator);
@@ -326,7 +324,7 @@ impl<'a> Compiler<'a> {
             if line.len() > max.saturating_sub(size) {
                 let field = if applied { padded } else { unpadded };
                 return Err(at(
-                    limit_exceeded("literal", max, (size + line.len()) as u64, "revise"),
+                    limit_exceeded("literal", max, (size + line.len()) as u64),
                     field,
                 ));
             }
@@ -371,12 +369,7 @@ impl<'a> Compiler<'a> {
         let max = self.config.max_file_bytes;
         if eol.len() > max - out.len() {
             return Err(at(
-                limit_exceeded(
-                    "literal",
-                    max,
-                    out.len() as u64 + eol.len() as u64,
-                    "revise",
-                ),
+                limit_exceeded("literal", max, out.len() as u64 + eol.len() as u64),
                 "join",
             ));
         }
@@ -412,11 +405,18 @@ impl<'a> Compiler<'a> {
         let dest = self.map(point, "after", None)?;
         if after == a - 1 || after == b {
             return Ok(Plan {
-                result: Splice {
-                    span: dest,
-                    text: String::new(),
-                },
-                source: Some(delete),
+                single_area: None,
+                writes: vec![
+                    Splice {
+                        span: delete,
+                        text: String::new(),
+                    },
+                    Splice {
+                        span: dest,
+                        text: String::new(),
+                    },
+                ],
+                charge: 0,
                 stationary: true,
                 closing_bytes: 0,
             });
@@ -438,9 +438,13 @@ impl<'a> Compiler<'a> {
             let bounds = self.span(prev, "source")?;
             let mapped = self.map(bounds, "source", Some(source))?;
             if mapped.end != delete.start {
-                let mut e = with_rev("TARGET_MODIFIED", "Move predecessor changed", self.current);
-                e["field"] = json!("source");
-                e["range"] = json!(source);
+                let mut e = with_rev(
+                    EditCode::TargetModified,
+                    "Move predecessor changed",
+                    self.current,
+                );
+                e.diagnostic.field = Some("source".into());
+                e.diagnostic.range = Some(source);
                 return Err(e);
             }
             let row = &data[mapped];
@@ -469,26 +473,47 @@ impl<'a> Compiler<'a> {
         text.push_str(payload);
         text.push_str(suffix);
         Ok(Plan {
-            result: Splice { span: dest, text },
-            source: Some(delete),
+            single_area: None,
+            writes: vec![
+                Splice {
+                    span: delete,
+                    text: String::new(),
+                },
+                Splice { span: dest, text },
+            ],
+            charge: size,
             stationary: false,
             closing_bytes: prefix.len(),
         })
     }
 
-    fn compile(&self, edit: &Edit, scan_remaining: &mut usize, remaining: usize) -> Result<Plan> {
+    fn compile(
+        &self,
+        edit: &Edit,
+        scan_remaining: &mut usize,
+        remaining: usize,
+        slots: &mut usize,
+        ordered: bool,
+    ) -> Result<Plan> {
         let op = &edit.op;
         let max = self.config.max_file_bytes;
         // 1. range / `after` resolution against the base offsets.
         let (span, target, target_pair) = match *op {
-            Op::Move { source, after } => return self.move_block(source, after, remaining),
+            Op::Move { source, after } => {
+                reserve(slots, 2)?;
+                return self.move_block(source, after, remaining);
+            }
+            Op::Substitute { range: None, .. } => {
+                (self.base.bom()..self.base.data.len(), "range", None)
+            }
             Op::Insert { after, .. } | Op::Copy { after, .. } => {
                 (self.after_span(after)?, "after", None)
             }
             Op::Replace { range, .. }
             | Op::Delete { range }
-            | Op::Substitute { range, .. }
-            | Op::Wrap { range, .. }
+            | Op::Substitute {
+                range: Some(range), ..
+            }
             | Op::Compose { range, .. } => (self.span(range, "range")?, "range", Some(range)),
         };
         let old = &self.base.data[span.clone()];
@@ -583,12 +608,16 @@ impl<'a> Compiler<'a> {
                 expect,
             } => {
                 // `from` nonempty and `expect > 0` are parse guarantees.
-                let from = self.literal(from, "from", Some(range))?;
-                let to = self.literal(to, "to", Some(range))?;
+                let from = self.literal(from, "from", range)?;
+                let to = self.literal(to, "to", range)?;
                 // Freshness before the match count: a stale or modified target
                 // never leaks expected/actual/matches from the superseded base.
                 let mapped = map_target()?;
-                let (actual, lines) = self.match_scan(old, range[0] as usize, &from);
+                // Full-body map includes both endpoints, so even a reverted
+                // journal change fails before searching the authorized head.
+                let old = &self.current.data[mapped.clone()];
+                let (actual, lines) =
+                    self.match_scan(old, range.map_or(1, |r| r[0] as usize), &from);
                 if actual != expect {
                     return Err(match_error(lines, actual, expect));
                 }
@@ -596,53 +625,30 @@ impl<'a> Compiler<'a> {
                 // the would-be replacement length, never the `to` operand.
                 let expanded = expansion_bytes(old.len(), from.len(), to.len(), actual);
                 if expanded > max as u64 {
-                    return Err(at(limit_exceeded("literal", max, expanded, "revise"), "to"));
+                    return Err(at(limit_exceeded("literal", max, expanded), "to"));
                 }
-                (mapped, old.replace(&from, &to))
-            }
-            Op::Wrap {
-                range,
-                before,
-                after,
-                indent,
-            } => {
-                let before = wrapper_line(before, "before")?;
-                let after = wrapper_line(after, "after")?;
-                let eol = self.newline("range", Some(range))?;
-                if before.len() > max {
-                    return Err(at(
-                        limit_exceeded("literal", max, before.len() as u64, "revise"),
-                        "before",
-                    ));
+                reserve(slots, actual)?;
+                let charge = expanded as usize;
+                if charge > remaining {
+                    return Err(limit_batch(max, "to"));
                 }
-                if after.len() > max - before.len() {
-                    let actual = if after.len() > max {
-                        after.len()
-                    } else {
-                        before.len() + after.len()
-                    };
-                    return Err(at(
-                        limit_exceeded("literal", max, actual as u64, "revise"),
-                        "after",
-                    ));
+                // Same immutable slice and normalized needle as match_scan.
+                let mut writes = Vec::with_capacity(actual);
+                for (offset, hit) in old.match_indices(&from) {
+                    // Both sums are bounded by mapped.end, at UTF-8 cuts.
+                    let start = mapped.start + offset;
+                    writes.push(Splice {
+                        span: start..start + hit.len(),
+                        text: to.clone(),
+                    });
                 }
-                // Freshness before the indentation measurement of this target.
-                let mapped = map_target()?;
-                let mut out = String::with_capacity((before.len() + eol.len()).min(max));
-                out.push_str(before);
-                out.push_str(eol);
-                self.indent(&mut out, old, indent, "indent", "range")?;
-                if !old.ends_with('\n') {
-                    out.push_str(eol);
-                }
-                if after.len() > max.saturating_sub(out.len()) {
-                    return Err(at(
-                        limit_exceeded("literal", max, (out.len() + after.len()) as u64, "revise"),
-                        "after",
-                    ));
-                }
-                out.push_str(after);
-                (mapped, out)
+                return Ok(Plan {
+                    single_area: (range.is_some() && actual == 1).then_some(mapped),
+                    writes,
+                    charge,
+                    stationary: false,
+                    closing_bytes: 0,
+                });
             }
             Op::Compose {
                 range,
@@ -659,12 +665,7 @@ impl<'a> Compiler<'a> {
                             // total never passes max, not even transiently.
                             if text.len() > max.saturating_sub(out.len()) {
                                 return Err(at(
-                                    limit_exceeded(
-                                        "literal",
-                                        max,
-                                        (out.len() + text.len()) as u64,
-                                        "revise",
-                                    ),
+                                    limit_exceeded("literal", max, (out.len() + text.len()) as u64),
                                     &part_path(k, "text"),
                                 ));
                             }
@@ -702,7 +703,7 @@ impl<'a> Compiler<'a> {
             }
         };
         if !text.is_empty() {
-            if span.is_empty() {
+            if span.is_empty() && !ordered {
                 // The synthesized separator belongs to the insertion point: an
                 // insert names its text, a copy names `after`.
                 let field = match *op {
@@ -717,16 +718,18 @@ impl<'a> Compiler<'a> {
                 if (at < self.base.data.len() || prev_lf) && !text.ends_with('\n') {
                     text.push_str(self.newline(field, None)?)
                 }
-            } else if matches!(op, Op::Replace { .. } | Op::Wrap { .. })
+            } else if matches!(op, Op::Replace { .. })
                 && old.ends_with('\n')
                 && !text.ends_with('\n')
             {
                 text.push_str(if old.ends_with("\r\n") { "\r\n" } else { "\n" })
             }
         }
+        reserve(slots, 1)?;
         Ok(Plan {
-            result: Splice { span: mapped, text },
-            source: None,
+            single_area: None,
+            charge: text.len(),
+            writes: vec![Splice { span: mapped, text }],
             stationary: false,
             closing_bytes: 0,
         })
@@ -734,17 +737,16 @@ impl<'a> Compiler<'a> {
 }
 /// Match-count diagnostics: the exact total and the first five base start
 /// lines. Zero matches must read the target; any other mismatch revises.
-fn match_error(lines: Vec<usize>, actual: usize, expect: usize) -> Value {
-    let mut e = error("PRECONDITION_FAILED", "Unexpected match count");
-    e["reason"] = json!("match_count");
-    e["field"] = json!("range");
-    e["expected"] = json!(expect);
-    e["actual"] = json!(actual);
-    e["matches"] = json!(lines);
-    if actual > 5 {
-        e["matches_truncated"] = json!(true);
-    }
-    e["next"] = json!(if actual == 0 { "read_target" } else { "revise" });
+fn match_error(lines: Vec<usize>, actual: usize, expect: usize) -> Failure {
+    let mut e = at(
+        error(EditCode::PreconditionFailed, "Unexpected match count"),
+        "range",
+    );
+    e.diagnostic.reason = Some("match_count");
+    e.diagnostic.expected = Some(expect);
+    e.diagnostic.actual = Some(actual);
+    e.diagnostic.matches = Some(lines);
+    e.diagnostic.matches_truncated = actual > 5;
     e
 }
 /// Overlap geometry of two conflicting targets: two points at one offset, a
@@ -764,7 +766,6 @@ fn batch_field(op: &Op) -> String {
         Op::Replace { .. } | Op::Insert { .. } => "text".to_owned(),
         Op::Copy { .. } | Op::Move { .. } => "source".to_owned(),
         Op::Substitute { .. } => "to".to_owned(),
-        Op::Wrap { .. } => "after".to_owned(),
         Op::Compose { ref parts, .. } => match parts.last() {
             Some(Part::Literal { .. }) => part_path(parts.len() - 1, "text"),
             Some(Part::Reference { .. }) => part_path(parts.len() - 1, "ref"),
@@ -786,10 +787,10 @@ pub(super) struct Changed {
     pub index: usize,
     pub old: OldSide,
     closing_bytes: usize,
+    leading_gap: usize,
     is_move: bool,
+    contiguous: bool,
     pub result_len: usize,
-    pub lfs: usize,
-    pub ends_lf: bool,
 }
 /// Compiled batch: execution splices (journaled unchanged, descending order),
 /// changed operations in input-index order, and the input indices of locally
@@ -806,19 +807,155 @@ pub(super) struct Batch {
 const UNCHANGED_LIMIT: usize = 8;
 const CHANGES_LIMIT: usize = 8;
 const META_BUDGET: usize = 2048;
-fn old_side(op: &Op) -> OldSide {
+fn old_side(op: &Op, lines: usize) -> OldSide {
     match *op {
         Op::Insert { after, .. } | Op::Copy { after, .. } => OldSide::After { n: after as u64 },
         Op::Replace { range, .. }
         | Op::Move { source: range, .. }
         | Op::Delete { range }
-        | Op::Substitute { range, .. }
-        | Op::Wrap { range, .. }
+        | Op::Substitute {
+            range: Some(range), ..
+        }
         | Op::Compose { range, .. } => OldSide::Range {
             a: range[0] as u64,
             b: range[1] as u64,
         },
+        Op::Substitute { range: None, .. } => OldSide::Range {
+            a: 1,
+            b: lines as u64,
+        },
     }
+}
+fn collision(lines: usize, i: usize, j: usize, field: &str, reason: &'static str) -> Failure {
+    let mut e = at(
+        error(
+            EditCode::Overlap,
+            "Overlapping edits or ambiguous insertion boundary",
+        ),
+        field,
+    );
+    e.diagnostic.reason = Some(reason);
+    e.diagnostic.edit_index = Some(i);
+    e.diagnostic.other_index = Some(j);
+    e.diagnostic.lines = Some(lines);
+    e
+}
+fn footprint_field(op: &Op, span: &Span) -> &'static str {
+    if span.is_empty() {
+        "after"
+    } else if matches!(op, Op::Move { .. }) {
+        "source"
+    } else {
+        "range"
+    }
+}
+
+/// Walk the surviving output once, before materializing any separators. A
+/// deleted run (including empty point blocks) does not reset the left edge.
+fn ordered_edges(compiler: &Compiler, plans: &mut [Plan], request: &Request) -> Result<()> {
+    enum Left {
+        Closed,
+        OpenBase,
+        OpenTarget(usize),
+        OpenBlock(usize),
+    }
+    let mut order: Vec<_> = plans
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.stationary)
+        .flat_map(|(i, p)| p.writes.iter().map(move |s| (i, s)))
+        .collect();
+    order.sort_unstable_by_key(|(i, s)| key(&s.span, *i));
+    let head = &compiler.current.data;
+    let mut left = Left::Closed;
+    let mut pos = compiler.current.bom();
+    let mut edges = vec![(false, false); plans.len()];
+    for (i, s) in order {
+        if pos < s.span.start {
+            if let Left::OpenBlock(j) = left {
+                edges[j].1 = true;
+            }
+            left = if head.as_bytes()[s.span.start - 1] == b'\n' {
+                Left::Closed
+            } else if s.span.start == head.len() {
+                Left::OpenBase
+            }
+            // An interior cut can expose a torn row after a match deletion.
+            else {
+                Left::OpenTarget(i)
+            };
+        }
+        pos = s.span.end;
+        if s.text.is_empty() {
+            continue;
+        }
+        let point = s.span.is_empty() && ordinary(&request.edits[i].op);
+        match left {
+            Left::OpenBlock(j) => edges[j].1 = true,
+            Left::OpenBase if point => edges[i].0 = true,
+            Left::OpenTarget(j) if point => {
+                let (a, b) = (i.min(j), i.max(j));
+                let field = footprint_field(&request.edits[a].op, &plans[a].writes[0].span);
+                return Err(collision(
+                    compiler.offsets.len() - 1,
+                    a,
+                    b,
+                    field,
+                    "touching_boundary",
+                ));
+            }
+            _ => {}
+        }
+        left = if s.text.ends_with('\n') {
+            Left::Closed
+        } else if point {
+            Left::OpenBlock(i)
+        } else {
+            Left::OpenTarget(i)
+        };
+    }
+    if let Left::OpenBlock(i) = left
+        && (pos < head.len() || head.ends_with('\n'))
+    {
+        edges[i].1 = true;
+    }
+    let max = compiler.config.max_file_bytes;
+    let mut remaining = max;
+    for (i, (plan, (prefix, suffix))) in plans.iter_mut().zip(edges).enumerate() {
+        let op = &request.edits[i].op;
+        let charge = || limit_batch(max, &batch_field(op));
+        let with_index = |mut e: Failure| {
+            e.diagnostic.edit_index = Some(i);
+            e
+        };
+        let eol = if prefix || suffix {
+            let field = if matches!(op, Op::Copy { .. }) {
+                "after"
+            } else {
+                "text"
+            };
+            let eol = compiler.newline(field, None).map_err(with_index)?;
+            let size =
+                plan.charge as u64 + eol.len() as u64 * (u64::from(prefix) + u64::from(suffix));
+            if size > max as u64 {
+                return Err(with_index(at(limit_exceeded("literal", max, size), field)));
+            }
+            plan.charge = size as usize;
+            eol
+        } else {
+            ""
+        };
+        remaining = remaining
+            .checked_sub(plan.charge)
+            .ok_or_else(|| with_index(charge()))?;
+        if prefix {
+            plan.writes[0].text.insert_str(0, eol);
+        }
+        if suffix {
+            plan.writes[0].text.push_str(eol);
+        }
+    }
+    Ok(())
 }
 pub(super) fn batch(
     base: &Snapshot,
@@ -828,43 +965,68 @@ pub(super) fn batch(
     config: &EditConfig,
 ) -> Result<Batch> {
     let compiler = Compiler::new(base, current, events, request.newline, config);
-    let mut plans = Vec::with_capacity(request.edits.len());
+    let mut plans = Vec::with_capacity(request.edits.len().min(MAX_SPLICES));
+    let mut slots = MAX_SPLICES;
     let mut remaining = config.max_file_bytes;
     let mut scan_remaining = config.max_file_bytes;
     for (i, edit) in request.edits.iter().enumerate() {
         let plan = compiler
-            .compile(edit, &mut scan_remaining, remaining)
+            .compile(
+                edit,
+                &mut scan_remaining,
+                remaining,
+                &mut slots,
+                request.ordered,
+            )
             .and_then(|s| {
                 remaining = remaining
-                    .checked_sub(s.result.text.len())
+                    .checked_sub(s.charge)
                     .ok_or_else(|| limit_batch(config.max_file_bytes, &batch_field(&edit.op)))?;
                 Ok(s)
             })
             .map_err(|mut e| {
-                e["edit_index"] = json!(i);
+                e.diagnostic.edit_index = Some(i);
                 e
             })?;
         plans.push(plan)
     }
+    let mut isolated = vec![true; plans.len()];
     for (i, a) in plans.iter().enumerate() {
+        // Preserve the legacy first conflicting input pair and move-side
+        // precedence. Across all owners this is bounded by C(4096, 2).
         for (j, b) in plans.iter().enumerate().skip(i + 1) {
-            for (left, field) in a.footprints() {
-                let Some((right, _)) = b.footprints().find(|(right, _)| overlap(left, right))
-                else {
-                    continue;
-                };
-                let mut e = error(
-                    "OVERLAP",
-                    "Overlapping edits or ambiguous insertion boundary",
-                );
-                e["reason"] = json!(overlap_kind(left, right));
-                e["field"] = json!(field);
-                e["edit_index"] = json!(i);
-                e["other_index"] = json!(j);
-                e["lines"] = json!(super::body_lines(base.body()));
-                return Err(e);
+            let op = &request.edits[i].op;
+            let relax = request.ordered && ordinary(op) && ordinary(&request.edits[j].op);
+            // F1.3 projected the entire ranged substitution. Reuse that
+            // partition only when no other write (or projected area) overlaps
+            // it, including shared untouched gaps and boundary points.
+            for (owner, plan, other) in [(i, a, b), (j, b, a)] {
+                if let Some(area) = &plan.single_area
+                    && (other.single_area.as_ref().is_some_and(|b| overlap(area, b))
+                        || other.writes.iter().any(|s| overlap(area, &s.span)))
+                {
+                    isolated[owner] = false;
+                }
+            }
+            for left in &a.writes {
+                if let Some(right) = b
+                    .writes
+                    .iter()
+                    .find(|r| batch_conflict(&left.span, &r.span, relax))
+                {
+                    return Err(collision(
+                        compiler.offsets.len() - 1,
+                        i,
+                        j,
+                        footprint_field(op, &left.span),
+                        overlap_kind(&left.span, &right.span),
+                    ));
+                }
             }
         }
+    }
+    if request.ordered {
+        ordered_edges(&compiler, &mut plans, request)?;
     }
     // Local identity is byte equality of the compiled replacement and the
     // current snapshot bytes at its mapped span; identical operations are
@@ -872,44 +1034,51 @@ pub(super) fn batch(
     let mut changed = Vec::new();
     let mut unchanged = Vec::new();
     let mut unchanged_total = 0usize;
-    let mut execute = Vec::with_capacity(plans.len());
+    let mut execute = Vec::with_capacity(MAX_SPLICES - slots);
     for (i, plan) in plans.into_iter().enumerate() {
         let Plan {
-            result,
-            source,
+            writes,
             stationary,
             closing_bytes,
+            ..
         } = plan;
-        if stationary || (source.is_none() && current.data[result.span.clone()] == result.text) {
+        let op = &request.edits[i].op;
+        let is_move = matches!(op, Op::Move { .. });
+        if stationary
+            || (!is_move
+                && writes
+                    .iter()
+                    .all(|s| current.data[s.span.clone()] == s.text))
+        {
             unchanged_total += 1;
             if unchanged.len() < UNCHANGED_LIMIT {
                 unchanged.push(i);
             }
         } else {
             let report = changed.len();
-            let payload = &result.text[closing_bytes..];
+            // Only adjacent hits form a single physical result. Separated
+            // matches cannot honestly describe intervening bytes as rewritten.
+            let contiguous = is_move || writes.windows(2).all(|p| p[0].span.end == p[1].span.start);
+            let (leading_gap, result_len) = match plan.single_area {
+                Some(area) if isolated[i] => (writes[0].span.start - area.start, plan.charge),
+                _ => (
+                    0,
+                    writes.iter().map(|s| s.text.len()).sum::<usize>() - closing_bytes,
+                ),
+            };
             changed.push(Changed {
                 index: i,
-                old: old_side(&request.edits[i].op),
+                old: old_side(op, compiler.offsets.len() - 1),
                 closing_bytes,
-                is_move: source.is_some(),
-                result_len: payload.len(),
-                lfs: payload.bytes().filter(|&b| b == b'\n').count(),
-                ends_lf: payload.ends_with('\n'),
+                is_move,
+                contiguous,
+                leading_gap,
+                result_len,
             });
-            if let Some(span) = source {
-                execute.push((
-                    Splice {
-                        span,
-                        text: String::new(),
-                    },
-                    report,
-                ));
-            }
-            execute.push((result, report));
+            execute.extend(writes.into_iter().map(|s| (s, report)));
         }
     }
-    execute.sort_unstable_by_key(|(p, _)| std::cmp::Reverse(p.span.start));
+    execute.sort_unstable_by_key(|(p, r)| std::cmp::Reverse(key(&p.span, changed[*r].index)));
     let (splices, report) = execute.into_iter().unzip();
     Ok(Batch {
         splices,
@@ -933,66 +1102,73 @@ fn stationary(old: OldSide, side: &NewSide) -> bool {
         _ => false,
     }
 }
-fn entry_value(index: usize, old: OldSide, side: &NewSide) -> Value {
-    let mut m = serde_json::Map::new();
-    m.insert("i".into(), json!(index));
-    match old {
-        OldSide::Range { a, b } => {
-            m.insert("old".into(), json!([a, b]));
-        }
-        OldSide::After { n } => {
-            m.insert("old_after".into(), json!(n));
-        }
-    }
-    match *side {
-        NewSide::Range(c, d) => {
-            m.insert("new".into(), json!([c, d]));
-        }
-        NewSide::After(after) => {
-            m.insert("new_after".into(), json!(after));
-        }
-        NewSide::Read => {
-            m.insert("read_required".into(), json!(true));
-        }
-    }
-    Value::Object(m)
+#[derive(Clone, Serialize)]
+struct Entry {
+    i: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old: Option<[u64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_after: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new: Option<[u64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_after: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    read_required: bool,
 }
-/// The single shaper for F1.3 metadata fields: budget measurement and the tool
-/// response both use it, so field names and markers cannot drift apart.
+fn entry_value(i: usize, old: OldSide, side: &NewSide) -> Entry {
+    let (old, old_after) = match old {
+        OldSide::Range { a, b } => (Some([a, b]), None),
+        OldSide::After { n } => (None, Some(n)),
+    };
+    let (new, new_after) = match *side {
+        NewSide::Range(a, b) => (Some([a, b]), None),
+        NewSide::After(n) => (None, Some(n)),
+        NewSide::Read => (None, None),
+    };
+    Entry {
+        i,
+        old,
+        old_after,
+        new,
+        new_after,
+        read_required: matches!(side, NewSide::Read),
+    }
+}
+/// Use the same typed shape for compact-JSON measurement and publication.
+#[derive(Serialize)]
+pub(super) struct Metadata {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<Entry>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    changes_truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unchanged: Vec<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unchanged_truncated: bool,
+}
 fn meta_fields(
-    changes: &[Value],
+    changes: &[Entry],
     changes_truncated: bool,
     unchanged: &[usize],
     unchanged_truncated: bool,
-) -> serde_json::Map<String, Value> {
-    let mut m = serde_json::Map::new();
-    if !changes.is_empty() {
-        m.insert("changes".into(), Value::Array(changes.to_vec()));
+) -> Metadata {
+    Metadata {
+        changes: changes.to_vec(),
+        changes_truncated,
+        unchanged: unchanged.to_vec(),
+        unchanged_truncated,
     }
-    if changes_truncated {
-        m.insert("changes_truncated".into(), json!(true));
-    }
-    if !unchanged.is_empty() {
-        m.insert("unchanged".into(), json!(unchanged));
-    }
-    if unchanged_truncated {
-        m.insert("unchanged_truncated".into(), json!(true));
-    }
-    m
 }
-fn meta_len(changes: &[Value], ct: bool, unchanged: &[usize], ut: bool) -> usize {
-    let m = meta_fields(changes, ct, unchanged, ut);
-    if m.is_empty() {
-        return 0;
-    }
-    serde_json::to_string(&Value::Object(m)).map_or(usize::MAX, |s| s.len())
+fn meta_len(changes: &[Entry], ct: bool, unchanged: &[usize], ut: bool) -> usize {
+    serde_json::to_string(&meta_fields(changes, ct, unchanged, ut)).map_or(usize::MAX, |s| s.len())
 }
 /// New side for a changed operation whose result slice starts at `s`, with
 /// `before` terminators emitted in the result prefix. `Read` whenever the
 /// slice does not cover whole result rows: payload merged with a neighbour, an
 /// unterminated preceding row, or an insert that does not close that row.
 fn side_at(
-    new_len: usize,
+    lfs: usize,
     bytes: &[u8],
     body_start: usize,
     s: usize,
@@ -1000,6 +1176,7 @@ fn side_at(
     before: usize,
 ) -> NewSide {
     let e = s + c.result_len;
+    let ends_lf = c.result_len > 0 && bytes[e - 1] == b'\n';
     let clean_prev = s == body_start || bytes[s - 1] == b'\n';
     if c.result_len == 0 {
         return if clean_prev {
@@ -1009,8 +1186,8 @@ fn side_at(
         };
     }
     if clean_prev {
-        if c.ends_lf || e == new_len {
-            let rows = c.lfs + usize::from(!c.ends_lf);
+        if ends_lf || e == bytes.len() {
+            let rows = lfs + usize::from(!ends_lf);
             return NewSide::Range(before as u64 + 1, (before + rows) as u64);
         }
         return NewSide::Read;
@@ -1032,9 +1209,9 @@ fn side_at(
         NewSide::Read
     } else if c.result_len == term {
         NewSide::After(before as u64 + 1)
-    } else if c.ends_lf || e == new_len {
+    } else if ends_lf || e == bytes.len() {
         let p1 = before + 1;
-        let rows = (c.lfs - 1) + usize::from(!c.ends_lf);
+        let rows = (lfs - 1) + usize::from(!ends_lf);
         NewSide::Range(p1 as u64 + 1, (p1 + rows) as u64)
     } else {
         NewSide::Read
@@ -1047,16 +1224,11 @@ fn side_at(
 /// forward pass over disjoint result slices, O(ops) memory, never O(file *
 /// edits): `before` is the cumulative terminator count of `new[body_start..s]`,
 /// the model's `present` prefix count (law `runState_present_prefix`).
-pub(super) fn metadata(
-    new: &str,
-    batch: &Batch,
-    rebased: bool,
-    noop: bool,
-) -> serde_json::Map<String, Value> {
+pub(super) fn metadata(new: &str, batch: &Batch, rebased: bool, noop: bool) -> Metadata {
     let changed = &batch.changed;
     let unchanged = &batch.unchanged;
     let unchanged_total = batch.unchanged_total;
-    let mut entries: Vec<Value> = Vec::with_capacity(changed.len().min(CHANGES_LIMIT));
+    let mut entries: Vec<Entry> = Vec::with_capacity(changed.len().min(CHANGES_LIMIT));
     let mut total = 0usize;
     if !noop {
         let bytes = new.as_bytes();
@@ -1064,25 +1236,34 @@ pub(super) fn metadata(
         let mut sides = vec![NewSide::Read; changed.len()];
         let mut scanned = body_start;
         let mut present = 0usize;
+        let mut projected = vec![false; changed.len()];
         for ((_, span), &i) in placements(&batch.splices).zip(batch.report.iter().rev()) {
             let c = &changed[i];
-            if c.is_move && span.is_empty() {
-                // The deletion advances physical coordinates, but only the
-                // insertion (always nonempty) defines the logical result.
+            // Project adjacent hits together once; skip separated hits entirely
+            // (Read). Their LFs are counted in the next gap exactly once.
+            if projected[i] || !c.contiguous || (c.is_move && span.is_empty()) {
                 continue;
             }
+            projected[i] = true;
             // A move's leading EOF separator closes the preceding result row.
-            let s = span.start + c.closing_bytes;
-            let e = span.end;
-            if s < body_start || e > new.len() {
+            // The unchanged left gap of an isolated hit precedes its shifted
+            // physical placement. The F3.2 expansion includes both gaps.
+            let Some(s) = (span.start + c.closing_bytes).checked_sub(c.leading_gap) else {
+                continue;
+            };
+            let Some(e) = s.checked_add(c.result_len) else {
+                continue;
+            };
+            if s < scanned || e > new.len() {
                 continue;
             }
             // Spans are disjoint and walked in position order, so the gaps
             // partition the result prefix; `s >= scanned` holds by induction.
             present += bytes[scanned..s].iter().filter(|&&b| b == b'\n').count();
             scanned = e;
-            sides[i] = side_at(new.len(), bytes, body_start, s, c, present);
-            present += c.lfs;
+            let lfs = bytes[s..e].iter().filter(|&&b| b == b'\n').count();
+            sides[i] = side_at(lfs, bytes, body_start, s, c, present);
+            present += lfs;
         }
         for (i, c) in changed.iter().enumerate() {
             let side = sides[i];

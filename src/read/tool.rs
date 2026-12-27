@@ -309,10 +309,10 @@ impl<S: ReadSource> ReadTool<S> {
                 .await
             {
                 Ok(file) => file,
-                Err(err) if err["code"] == "AGT_EDIT_UNSAFE_PATH" => {
+                Err(err) if err.code == crate::edit::EditCode::UnsafePath => {
                     return Ok(ReadOutcome::Failed {
                         code: AGT_READ_UNSAFE_PATH,
-                        message: err["message"].as_str().unwrap_or("Snapshot failed").into(),
+                        message: err.message,
                     });
                 }
                 Err(_) => {
